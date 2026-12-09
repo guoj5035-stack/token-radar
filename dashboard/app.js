@@ -51,6 +51,7 @@ function header(active, showEvidence = false) {
         <span class="pill amber">growth term cut by holdout</span>
         <span class="pill grey">snapshot-only</span>
       </div>
+      <p class="small" style="margin-top:10px">Evidence on this page: <a href="#method">holdout chart & odds calibration</a> · rank-stability bands below · farm planner with verdict census. Every number is recomputed from the sealed snapshot by the entry program.</p>
     </div>
     <div class="kpi"><b>${num(v.loo_rmse_dex, 4)} dex</b><span>LOO valuation error</span></div>
     <div class="kpi"><b>${num(v.loo_r2, 3)}</b><span>LOO R²</span></div>
@@ -89,6 +90,100 @@ function intervalBar(row) {
   return `<div class="interval" title="Parameter interval inside predictive interval"><i style="left:${left}%;width:${width}%"></i><em style="left:${mark}%"></em></div>`;
 }
 
+// --- Evidence charts (all data-driven from window.RADAR) ---
+
+function calibrationChart() {
+  const o = R.validation.odds;
+  const pts = o.calibration_oof;
+  const W = 520, H = 330, L = 52, B = 40, T = 14, Rr = 14;
+  const max = Math.max(...pts.flatMap((c) => [c.mean_pred, c.observed])) * 1.15;
+  const x = (v) => L + (v / max) * (W - L - Rr);
+  const y = (v) => H - B - (v / max) * (H - B - T);
+  const grid = [0, 0.1, 0.2, 0.3].filter((g) => g <= max).map((g) =>
+    `<line class="axis" x1="${L}" y1="${y(g)}" x2="${W - Rr}" y2="${y(g)}"/><text x="${L - 6}" y="${y(g) + 3}" text-anchor="end">${g.toFixed(1)}</text><text x="${x(g)}" y="${H - B + 16}" text-anchor="middle">${g.toFixed(1)}</text>`).join('');
+  const points = pts.map((c, i) => {
+    const flip = c.mean_pred > max * 0.62;
+    return `<circle class="pt" cx="${x(c.mean_pred)}" cy="${y(c.observed)}" r="${4 + Math.sqrt(c.n) / 3}"/><text class="pt-label" x="${x(c.mean_pred) + (flip ? -9 : 9)}" y="${y(c.observed) - 6}" ${flip ? 'text-anchor="end"' : ''}>Q${i + 1} ${num(c.mean_pred, 3)}→${num(c.observed, 3)}</text>`;
+  }).join('');
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Out-of-fold calibration chart">
+    ${grid}
+    <line class="diag" x1="${x(0)}" y1="${y(0)}" x2="${x(max)}" y2="${y(max)}"/>
+    <text x="${x(max) - 4}" y="${y(max) + 12}" text-anchor="end">perfect calibration</text>
+    ${points}
+    <text x="${(W + L) / 2}" y="${H - 4}" text-anchor="middle">mean predicted probability (out-of-fold quintile)</text>
+    <text x="14" y="${H / 2}" text-anchor="middle" transform="rotate(-90 14 ${H / 2})">observed launch-record rate</text>
+  </svg>`;
+}
+
+function aucBars() {
+  const o = R.validation.odds;
+  const entries = Object.entries(o.variants_cv_auc).sort((a, b) => b[1] - a[1]);
+  const W = 520, rowH = 24, H = entries.length * rowH + 34, L = 118, Rr = 58;
+  const lo = 0.5, hi = 0.75;
+  const x = (v) => L + ((v - lo) / (hi - lo)) * (W - L - Rr);
+  const bars = entries.map(([name, auc], i) => {
+    const yy = 10 + i * rowH;
+    const sel = name === o.variant;
+    return `<text x="${L - 6}" y="${yy + 13}" text-anchor="end" class="${sel ? 'pt-label' : ''}">${esc(name)}${sel ? ' · selected' : ''}</text>
+    <rect class="${sel ? 'bar-sel' : 'bar-alt'}" x="${x(lo)}" y="${yy + 2}" width="${x(auc) - x(lo)}" height="14" rx="3"/>
+    <text class="val" x="${x(auc) + 5}" y="${yy + 14}">${num(auc, 4)}</text>`;
+  }).join('');
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Cross-validated AUC by odds variant">
+    <line class="cut" x1="${x(0.5)}" y1="4" x2="${x(0.5)}" y2="${H - 24}"/>
+    <text x="${x(0.5)}" y="${H - 10}" text-anchor="middle">0.50 = coin flip</text>
+    ${bars}
+  </svg>
+  <div class="legend"><span><i style="background:var(--teal)"></i>selected variant</span><span><i style="background:#c9c2ab"></i>other encodings — all seven land in the same narrow band</span></div>`;
+}
+
+function holdoutChart() {
+  const v = R.validation.valuation;
+  const models = [
+    ['Selected Huber\n[cat+age+chains]', v.loo_rmse_dex, v.walkforward_rmse_dex],
+    ['Pure size curve', v.size_only_loo_rmse_dex, v.size_only_walkforward_rmse_dex],
+    ['Selected + 7d growth\n(cut)', v.growth_added_loo_rmse_dex, v.growth_added_walkforward_rmse_dex],
+  ];
+  const W = 560, H = 320, L = 52, B = 52, T = 26;
+  const lo = 0.88, hi = 1.0;
+  const y = (val) => H - B - ((val - lo) / (hi - lo)) * (H - B - T);
+  const groupW = (W - L - 14) / models.length;
+  const grid = [0.88, 0.92, 0.96, 1.0].map((g) =>
+    `<line class="axis" x1="${L}" y1="${y(g)}" x2="${W - 14}" y2="${y(g)}"/><text x="${L - 6}" y="${y(g) + 3}" text-anchor="end">${g.toFixed(2)}</text>`).join('');
+  const bars = models.map(([label, loo, wf], i) => {
+    const gx = L + i * groupW + groupW / 2;
+    const bw = 34;
+    return `<rect class="bar-loo" x="${gx - bw - 3}" y="${y(loo)}" width="${bw}" height="${y(lo) - y(loo)}" rx="3"/>
+    <rect class="bar-wf" x="${gx + 3}" y="${y(wf)}" width="${bw}" height="${y(lo) - y(wf)}" rx="3"/>
+    <text class="val" x="${gx - bw / 2 - 3}" y="${y(loo) - 5}" text-anchor="middle">${num(loo, 4)}</text>
+    <text class="val" x="${gx + bw / 2 + 3}" y="${y(wf) - 5}" text-anchor="middle">${num(wf, 4)}</text>
+    ${label.split('\n').map((ln, j) => `<text x="${gx}" y="${H - B + 16 + j * 13}" text-anchor="middle">${esc(ln)}</text>`).join('')}`;
+  }).join('');
+  const gain = v.size_only_loo_rmse_dex - v.loo_rmse_dex;
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Holdout RMSE comparison">
+    ${grid}${bars}
+    <text x="${L + 4}" y="${T - 8}">RMSE in dex (log₁₀ error) — axis zoomed to 0.88–1.00; lower is better</text>
+  </svg>
+  <div class="legend"><span><i style="background:var(--teal)"></i>leave-one-out</span><span><i style="background:var(--blue)"></i>walk-forward</span></div>
+  <div class="callout"><strong>Honest read:</strong> category + age corrections buy only <strong>${num(gain, 4)} dex</strong> of LOO gain over the pure size curve, and 7-day growth makes both holdouts worse, so it is cut. The signal is weak — that is exactly why every board value ships with a bootstrap interval instead of a bare point estimate.</div>`;
+}
+
+function rankBand(row) {
+  const n = R.rows.length;
+  const pos = (r) => (((r - 1) / (n - 1)) * 100).toFixed(2);
+  return `<div class="rankband" title="Bootstrap rank interval ${row.rank_p10}–${row.rank_p90} of ${n}; red mark = top-40 cutoff"><i style="left:${pos(row.rank_p10)}%;width:${Math.max(1.5, pos(row.rank_p90) - pos(row.rank_p10))}%"></i><em style="left:${pos(row.rank)}%"></em><b style="left:${pos(40)}%"></b></div>
+  <div class="probbar" title="Bootstrap probability of a top-40 rank"><i style="width:${(row.top40_prob * 100).toFixed(1)}%"></i></div>`;
+}
+
+function stabilitySection() {
+  const v = R.validation.valuation;
+  const top = R.rows.slice(0, 12);
+  return `<section class="card pad" style="margin-bottom:14px" aria-label="Bootstrap rank stability">
+    <h2>Rank stability under ${v.bootstrap_replicates.toLocaleString('en-US')} bootstrap refits</h2>
+    <p class="small">Each band is a protocol's bootstrap rank interval (p10–p90) across all ${R.rows.length} ranked rows; the black tick is its board rank and the red mark is the top-40 cutoff. Median interval width is ${v.rank_width_median} ranks (p90 width ${v.rank_width_p90}); <strong>${v.top40_ge_95_count} candidates hold a top-40 rank in ≥95% of refits</strong>. Narrow bands at the head, honest width in the tail — the ranking shows its own uncertainty.</p>
+    ${top.map((r) => `<div class="stab-row"><div><a href="#detail/${esc(r.slug)}"><b>#${r.rank} ${esc(r.name)}</b></a><div class="small">${money(r.valuation_usd)} · param ${money(r.param_p10_usd)}–${money(r.param_p90_usd)}</div></div>${rankBand(r)}<div class="num">${r.rank_p10}–${r.rank_p90}<div class="small">top-40 ${pct(r.top40_prob, 0)}</div></div></div>`).join('')}
+  </section>`;
+}
+
 function plannerMath(row, capital, scenario) {
   const f = row.farm;
   const gas = f.setup_gas_usd + f.weekly_gas_usd * f.weeks + f.claim_gas_usd;
@@ -124,19 +219,39 @@ function renderPlanner(state) {
   }
   const totalNet = picks.reduce((a, p) => a + p.m.net, 0);
   const totalHours = picks.reduce((a, p) => a + p.r.farm.hours, 0);
+  const census = { 'worth-it': 0, marginal: 0, skip: 0 };
+  R.rows.forEach((r) => { census[r.farm.verdict] = (census[r.farm.verdict] || 0) + 1; });
+  const otherScenario = scenario === 'base' ? 'upside' : 'base';
+  const otherNet = picks.reduce((a, p) => a + plannerMath(p.r, p.alloc, otherScenario).net, 0);
+  const allocColors = ['#0d6b5f', '#245f8f', '#b86a12', '#5b8a72', '#7a6a9e', '#a83a32'];
   return `
   <section class="card planner" aria-label="Portfolio planner">
     <div class="planner-inputs">
-      <h2>Farm portfolio planner</h2>
-      <p class="small">Greedy allocation by scenario net/hour. Base is pure pro-rata; upside assumes a larger pool and activity weighting. If nothing clears the ledger, the planner keeps cash.</p>
+      <h2>Farm portfolio planner — try a budget</h2>
+      <p class="small">Greedy allocation by scenario net/hour after gas, time, and 5%/year opportunity cost. Base is pure pro-rata (${pct(R.farm_assumptions.base_pool_frac, 0)} pool); upside assumes a larger pool and activity weighting. If nothing clears the ledger, the planner keeps cash.</p>
+      <div class="presets" role="group" aria-label="Budget presets">${[1000, 5000, 25000].map((b) => `<button type="button" data-budget="${b}" class="${capital === b ? 'on' : ''}">${money(b)}</button>`).join('')}</div>
       <label>Total capital <input id="planner-capital" type="number" min="100" step="100" value="${capital}"></label>
       <label>Weekly hours <input id="planner-hours" type="number" min="0.25" step="0.25" value="${weeklyHours}"></label>
       <label>Scenario <select id="planner-scenario"><option value="base" ${scenario === 'base' ? 'selected' : ''}>Base pro-rata</option><option value="upside" ${scenario === 'upside' ? 'selected' : ''}>Upside activity-weighted</option></select></label>
       <p class="small">Allocated ${money(capital - remaining)} of ${money(capital)} · expected net ${money(totalNet)} · ${totalHours.toFixed(1)} total hours over hold periods.</p>
+      <div class="vs">
+        <div class="score"><b>${money(scenario === 'base' ? totalNet : otherNet)}</b><span>net · base pro-rata</span></div>
+        <div class="score"><b>${money(scenario === 'upside' ? totalNet : otherNet)}</b><span>net · upside scenario</span></div>
+      </div>
     </div>
     <div class="planner-results">
-      ${picks.length === 0 ? '<div class="empty">No allocation clears this scenario after gas, time, and opportunity cost. Keeping cash is the model’s answer.</div>' : picks.map((p, i) => `
-        <div class="alloc"><b>#${i + 1}</b><div><a href="#detail/${esc(p.r.slug)}"><b>${esc(p.r.name)}</b></a><br><span>rank ${p.r.rank} · odds ${pct(p.r.launch_odds_calibrated)}</span></div><b>${money(p.alloc)}</b><span>reward ${money(p.m.reward)}</span><span>${money(p.m.netHour)}/hour</span></div>`).join('')}
+      <div>
+        <h3>Verdict census across all ${R.rows.length} ranked protocols</h3>
+        <div class="census" role="img" aria-label="${census['worth-it']} worth it, ${census.marginal} marginal, ${census.skip} skip">
+          ${census['worth-it'] ? `<div class="c-worth" style="width:${(census['worth-it'] / R.rows.length) * 100}%">${census['worth-it']} worth it</div>` : ''}
+          <div class="c-marg" style="width:${(census.marginal / R.rows.length) * 100}%">${census.marginal} marginal</div>
+          <div class="c-skip" style="width:${(census.skip / R.rows.length) * 100}%">${census.skip} skip</div>
+        </div>
+        <p class="small">Under the conservative pro-rata baseline, <strong>no protocol is an unconditional “worth it”</strong> — ${census.marginal} are marginal (only pay under the upside scenario or at the right capital tier) and ${census.skip} fail their own ledger. The planner below only spends when a pick clears its costs.</p>
+      </div>
+      ${picks.length ? `<div><h3>Allocation of ${money(capital)}</h3><div class="allocbar">${picks.map((p, i) => `<div style="width:${(p.alloc / capital) * 100}%;background:${allocColors[i % allocColors.length]}" title="${esc(p.r.name)} ${money(p.alloc)}"></div>`).join('')}${remaining > 0 ? `<div style="width:${(remaining / capital) * 100}%;background:#ece7d8" title="kept in cash ${money(remaining)}"></div>` : ''}</div><p class="small">Coloured segments are allocations in pick order; pale segment is cash deliberately left unspent.</p></div>` : ''}
+      ${picks.length === 0 ? '<div class="empty">No allocation clears this scenario after gas, time, and opportunity cost. Keeping cash is the model’s answer — try the upside scenario or a larger budget to see the marginal set.</div>' : picks.map((p, i) => `
+        <div class="alloc"><b>#${i + 1}</b><div><a href="#detail/${esc(p.r.slug)}"><b>${esc(p.r.name)}</b></a><br><span>rank ${p.r.rank} · odds ${pct(p.r.launch_odds_calibrated)} · top-40 ${pct(p.r.top40_prob, 0)}</span></div><b>${money(p.alloc)}</b><span>reward ${money(p.m.reward)} · net ${money(p.m.net)}</span><span>${money(p.m.netHour)}/hour</span></div>`).join('')}
     </div>
   </section>`;
 }
@@ -185,7 +300,7 @@ function boardTable(state) {
         <td class="num">${money(r.tvl_usd)}</td>
         <td class="num"><strong>${money(r.valuation_usd)}</strong><div class="small">pred. ${money(r.predictive_p10_usd)}–${money(r.predictive_p90_usd)}</div></td>
         <td class="num">${money(r.param_p10_usd)}–${money(r.param_p90_usd)}${intervalBar(r)}</td>
-        <td class="num">${r.rank_p10}–${r.rank_p90}<div class="small">top-40 ${pct(r.top40_prob, 0)} · ${esc(r.rank_evidence)}</div></td>
+        <td class="num">${r.rank_p10}–${r.rank_p90}${rankBand(r)}<div class="small">top-40 ${pct(r.top40_prob, 0)} · ${esc(r.rank_evidence)}</div></td>
         <td class="num"><strong>${pct(r.launch_odds_calibrated)}</strong><div class="small">raw ${pct(r.launch_odds_raw)}</div></td>
         <td class="num">${money(r.expected_value_usd)}</td>
         <td class="num"><span class="${verdictClass(r.farm.verdict)}">${verdictLabel(r.farm.verdict)}</span><div class="small">${money(r.farm.net_hour_base_usd)}/h base · ${money(r.farm.net_hour_upside_usd)}/h upside</div></td>
@@ -212,6 +327,7 @@ function renderBoard(state) {
       <label class="checkline"><input id="f-watch" type="checkbox" ${state.get('watch') === '1' ? 'checked' : ''}> Watchlist only</label>
     </section>
     <section id="board-results">${boardTable(state)}</section>
+    ${stabilitySection()}
     ${renderPlanner(state)}
     <p class="footer">Implied value is the Huber valuation if a token launched at the snapshot’s live-token size curve. Expected value multiplies that valuation by calibrated cross-sectional launch odds; it is a ranking aid, not a promise that a token will launch.</p>
   </main>`;
@@ -247,6 +363,9 @@ function bindBoard(state) {
       const next = new URLSearchParams(state); next.set(key, el.value); location.hash = `#board?${next}`;
     });
   }
+  document.querySelectorAll('[data-budget]').forEach((btn) => btn.addEventListener('click', () => {
+    const next = new URLSearchParams(state); next.set('capital', btn.dataset.budget); location.hash = `#board?${next}`;
+  }));
   bindRows();
 }
 
@@ -344,6 +463,7 @@ function renderMethod(state) {
           <tr><td>Pure size curve</td><td>${num(v.size_only_loo_rmse_dex, 4)} dex · R² ${num(v.size_only_loo_r2, 3)}</td><td>${num(v.size_only_walkforward_rmse_dex, 4)} dex</td></tr>
           <tr><td>Selected + 7-day growth</td><td>${num(v.growth_added_loo_rmse_dex, 4)} dex</td><td>${num(v.growth_added_walkforward_rmse_dex, 4)} dex</td></tr>
         </tbody></table>
+        ${holdoutChart()}
         <p><strong>Decision:</strong> growth is cut. It worsens both holdouts, so change_7d is displayed as context but never enters valuation. Category and age corrections survive only under heavy shrinkage; their combined LOO gain over size alone is about ${num(v.size_only_loo_rmse_dex - v.loo_rmse_dex, 4)} dex.</p>
         <p><strong>Intervals:</strong> ${v.bootstrap_replicates.toLocaleString('en-US')} pairs-bootstrap Huber refits (seed ${v.bootstrap_seed}) give parameter and rank intervals. Predictive intervals add the LOO residual scale q80=${num(v.q80_abs_loo_resid_dex, 3)} dex; LOO coverage at that width is ${pct(v.interval_coverage_80, 1)}.</p>
       </article>
@@ -354,7 +474,10 @@ function renderMethod(state) {
           ${Object.entries(o.variants_cv_auc).map(([name, auc]) => `<tr><td>${esc(name)}${name === o.variant ? ' · selected' : ''}</td><td>${num(auc, 4)}</td></tr>`).join('')}
         </tbody></table>
         <p>Selected variant <strong>${esc(o.variant)}</strong>: mean CV AUC ${num(o.cv_auc_mean, 4)}, weakest fold ${num(o.cv_auc_min, 4)}. Seven encodings land in the same narrow band, so the page reports the ceiling instead of chasing a prettier number.</p>
+        ${aucBars()}
         <h3>Out-of-fold calibration</h3>
+        ${calibrationChart()}
+        <p class="small">Each point is one out-of-fold quintile (n=${o.calibration_oof[0].n} each): mean predicted probability against the observed launch-record rate. Points near the dashed diagonal mean the displayed odds mean what they say; the top quintile over-predicts (${num(o.calibration_oof[o.calibration_oof.length - 1].mean_pred, 3)} predicted vs ${num(o.calibration_oof[o.calibration_oof.length - 1].observed, 3)} observed), which is why board odds are recalibrated through this table rather than shown raw. AUC ${num(o.cv_auc_mean, 4)} is a modest, honest ceiling for a cross-sectional signal — not a launch forecast.</p>
         <table class="method-table"><thead><tr><th>Mean predicted</th><th>Observed</th><th>n</th></tr></thead><tbody>
           ${o.calibration_oof.map((c) => `<tr><td>${num(c.mean_pred, 3)}</td><td>${num(c.observed, 3)}</td><td>${c.n}</td></tr>`).join('')}
         </tbody></table>
