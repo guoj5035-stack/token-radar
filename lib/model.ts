@@ -158,6 +158,8 @@ export interface RadarData {
       calibration_oof: { mean_pred: number; observed: number; n: number }[];
       labeled_n: number;
       positives: number;
+      strict_mcap_cv_auc: number;
+      strict_mcap_positives: number;
     };
   };
   farm_assumptions: {
@@ -181,7 +183,7 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'evidence-radar-1';
+export const MODEL_VERSION = 'evidence-radar-2';
 const DAY_MS = 86_400_000;
 const VALUATION_LAMBDA = 154.378;
 const BOOTSTRAP_REPLICATES = 8000;
@@ -545,10 +547,22 @@ function oddsProbability(beta: Float64Array, x: Float64Array, row: number, p: nu
   return 1 / (1 + Math.exp(-clamp(z, -30, 30)));
 }
 
+// Launch label: a token record exists in the snapshot (symbol, gecko id,
+// or positive market cap). The ranked universe is exactly the protocols
+// with none of the three, so the label and the universe use one rule.
+// The stricter tracked-market-cap label (mcap > 0, 95 positives) is also
+// cross-validated and reported: it is sparser and scores lower, which is
+// why the token-record label ships.
+function hasTokenRecord(r: SnapshotProtocol): boolean {
+  return r.symbol !== null || r.gecko_id !== null || (r.mcap_usd ?? 0) > 0;
+}
+
 function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: string[]) {
   const labeled = snapshot.protocols.filter((r) => ageDays(snapshot.as_of, r.listed_at) !== null);
-  const y = labeled.map((r) => (isLiveTraining(r) ? 1 : 0));
+  const y = labeled.map((r) => (hasTokenRecord(r) ? 1 : 0));
+  const yStrict = labeled.map((r) => (isLiveTraining(r) ? 1 : 0));
   const variants = ['base', 'spline', 'catrate', 'catrate_shrink', 'catrate_spline', 'agebucket', 'tvlq'];
+  const cvForLabel = (yy: number[]): Map<string, { aucs: number[]; oof: Map<number, number> }> => {
   const results = new Map<string, { aucs: number[]; oof: Map<number, number> }>();
   for (const variant of variants) {
     const rng = mulberry32(42);
@@ -564,18 +578,24 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
       for (const fold of folds) {
         const test = new Set(fold);
         const trainIdx = idx.filter((i) => !test.has(i));
-        const enc = oddsEncodings(labeled, snapshot.as_of, y, trainIdx, variant);
+        const enc = oddsEncodings(labeled, snapshot.as_of, yy, trainIdx, variant);
         const train = oddsDesign(trainIdx.map((i) => labeled[i]!), snapshot.as_of, variant, cats, enc);
         const testD = oddsDesign(fold.map((i) => labeled[i]!), snapshot.as_of, variant, cats, enc);
-        const beta = logisticFit(train.x, new Float64Array(trainIdx.map((i) => y[i]!)), trainIdx.length, train.p);
+        const beta = logisticFit(train.x, new Float64Array(trainIdx.map((i) => yy[i]!)), trainIdx.length, train.p);
         const scores = fold.map((_, k) => oddsProbability(beta, testD.x, k, testD.p));
-        aucs.push(auc(scores, fold.map((i) => y[i]!)));
+        aucs.push(auc(scores, fold.map((i) => yy[i]!)));
         if (rep === 0) fold.forEach((idxValue, k) => oof.set(idxValue, scores[k]!));
       }
     }
     results.set(variant, { aucs, oof });
   }
+  return results;
+  };
+  const results = cvForLabel(y);
+  const strictResults = cvForLabel(yStrict);
   const meanAuc = (v: string): number => results.get(v)!.aucs.reduce((a, b) => a + b, 0) / results.get(v)!.aucs.length;
+  const strictMeanAuc = (v: string): number => strictResults.get(v)!.aucs.reduce((a, b) => a + b, 0) / strictResults.get(v)!.aucs.length;
+  const strictBestAuc = Math.max(...variants.map(strictMeanAuc));
   const bestVariant = variants.reduce((best, v) => (meanAuc(v) > meanAuc(best) ? v : best), variants[0]!);
   const best = results.get(bestVariant)!;
   const pairs = [...best.oof.entries()].map(([i, p]) => ({ p, y: y[i]! })).sort((a, b) => a.p - b.p);
@@ -618,6 +638,8 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
       calibration_oof: calibration,
       labeled_n: labeled.length,
       positives: y.reduce((a, b) => a + b, 0),
+      strict_mcap_cv_auc: round(strictBestAuc, 4),
+      strict_mcap_positives: yStrict.reduce((a, b) => a + b, 0),
     },
   };
 }

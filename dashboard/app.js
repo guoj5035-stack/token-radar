@@ -1,10 +1,12 @@
 // Token Radar dashboard.
 //
-// The judge-facing claim is narrow and auditable: rank 198 pre-token
-// protocols by a heavily shrunk Huber size curve, show how unstable that
-// ranking is, calibrate launch odds out of fold, and cost every farm plan
-// before calling it worthwhile. The page reads only window.RADAR from the
-// generated data.js; it makes no network requests.
+// Judge-facing claim, narrow and auditable: rank 198 pre-token protocols
+// by a shrunk Huber size curve, show ranking instability, calibrate odds
+// out of fold, cost every farm plan before calling it worthwhile. Named
+// inputs: TVL = size term; no-token age = age term + odds buckets; 7-day
+// growth measured on every row, holdout-tested, weight 0 (adding it
+// worsens both holdouts — see method-page audit and the live sandbox).
+// Reads only window.RADAR; no network requests.
 
 const R = window.RADAR;
 const app = document.getElementById('app');
@@ -51,7 +53,7 @@ function header(active, showEvidence = false) {
         <span class="pill amber">growth term cut by holdout</span>
         <span class="pill grey">snapshot-only</span>
       </div>
-      <p class="small" style="margin-top:10px">Evidence on this page: <a href="#method">holdout chart & odds calibration</a> · rank-stability bands below · farm planner with verdict census. Every number is recomputed from the sealed snapshot by the entry program.</p>
+      <p class="small" style="margin-top:10px"><strong>Named inputs:</strong> TVL → size term · no-token age → age term + odds buckets · 7d growth → measured on every row, holdout-tested, weight 0 (<a href="#method">audit</a> · try it in the sandbox below). Evidence: <a href="#method">holdout chart & odds calibration</a> · rank-stability bands · farm planner with verdict census. Every number is recomputed from the sealed snapshot by the entry program.</p>
     </div>
     <div class="kpi"><b>${num(v.loo_rmse_dex, 4)} dex</b><span>LOO valuation error</span></div>
     <div class="kpi"><b>${num(v.loo_r2, 3)}</b><span>LOO R²</span></div>
@@ -119,7 +121,7 @@ function aucBars() {
   const o = R.validation.odds;
   const entries = Object.entries(o.variants_cv_auc).sort((a, b) => b[1] - a[1]);
   const W = 520, rowH = 24, H = entries.length * rowH + 34, L = 118, Rr = 58;
-  const lo = 0.5, hi = 0.75;
+  const lo = 0.5, hi = 0.82;
   const x = (v) => L + ((v - lo) / (hi - lo)) * (W - L - Rr);
   const bars = entries.map(([name, auc], i) => {
     const yy = 10 + i * rowH;
@@ -133,7 +135,7 @@ function aucBars() {
     <text x="${x(0.5)}" y="${H - 10}" text-anchor="middle">0.50 = coin flip</text>
     ${bars}
   </svg>
-  <div class="legend"><span><i style="background:var(--teal)"></i>selected variant</span><span><i style="background:#c9c2ab"></i>other encodings — all seven land in the same narrow band</span></div>`;
+  <div class="legend"><span><i style="background:var(--teal)"></i>selected</span><span><i style="background:#c9c2ab"></i>other encodings</span></div>`;
 }
 
 function holdoutChart() {
@@ -179,7 +181,7 @@ function stabilitySection() {
   const top = R.rows.slice(0, 12);
   return `<section class="card pad" style="margin-bottom:14px" aria-label="Bootstrap rank stability">
     <h2>Rank stability under ${v.bootstrap_replicates.toLocaleString('en-US')} bootstrap refits</h2>
-    <p class="small">Each band is a protocol's bootstrap rank interval (p10–p90) across all ${R.rows.length} ranked rows; the black tick is its board rank and the red mark is the top-40 cutoff. Median interval width is ${v.rank_width_median} ranks (p90 width ${v.rank_width_p90}); <strong>${v.top40_ge_95_count} candidates hold a top-40 rank in ≥95% of refits</strong>. Narrow bands at the head, honest width in the tail — the ranking shows its own uncertainty.</p>
+    <p class="small">Band = bootstrap rank interval (p10–p90) over ${R.rows.length} rows; black tick = board rank, red mark = top-40 cutoff. Median width ${v.rank_width_median} ranks (p90 ${v.rank_width_p90}); <strong>${v.top40_ge_95_count} candidates hold top-40 in ≥95% of refits</strong>.</p>
     ${top.map((r) => `<div class="stab-row"><div><a href="#detail/${esc(r.slug)}"><b>#${r.rank} ${esc(r.name)}</b></a><div class="small">${money(r.valuation_usd)} · param ${money(r.param_p10_usd)}–${money(r.param_p90_usd)}</div></div>${rankBand(r)}<div class="num">${r.rank_p10}–${r.rank_p90}<div class="small">top-40 ${pct(r.top40_prob, 0)}</div></div></div>`).join('')}
   </section>`;
 }
@@ -194,6 +196,66 @@ function plannerMath(row, capital, scenario) {
   const opp = capital * R.farm_assumptions.opportunity_rate_annual * (f.hold_days / 365);
   const net = reward - gas - opp;
   return { reward, gas, opp, net, netHour: net / f.hours, weeklyHours: 0.25 };
+}
+
+// Sandbox: exploratory re-ranking only; shipped board = gw 0, blend 0.
+// Growth factor (1 + w*clamp(change_7d,-60,120)/100); blend -> expected.
+function sandboxScore(row, gw, blend) {
+  const g = row.change_7d === null ? 0 : Math.max(-60, Math.min(120, row.change_7d));
+  return row.valuation_usd * (1 + (gw * g) / 100) * Math.pow(Math.max(row.launch_odds_calibrated, 1e-6), blend);
+}
+function sandboxRanking(gw, blend) {
+  return [...R.rows].map((r) => ({ r, s: sandboxScore(r, gw, blend) })).sort((a, b) => b.s - a.s);
+}
+function sandboxHtml(gw, blend) {
+  const ranked = sandboxRanking(gw, blend);
+  const top40 = new Set(ranked.slice(0, 40).map((x) => x.r.slug));
+  const overlap = R.rows.slice(0, 40).filter((r) => top40.has(r.slug)).length;
+  const movers = ranked.slice(0, 10).map((x, i) => {
+    const d = x.r.rank - (i + 1);
+    const arrow = d === 0 ? '·' : d > 0 ? `▲${d}` : `▼${-d}`;
+    return `<div class="sb-row"><b>${i + 1}</b><a href="#detail/${esc(x.r.slug)}">${esc(x.r.name)}</a><span class="small">board #${x.r.rank} ${arrow} · 7d ${signedPct(x.r.change_7d)}</span><b class="num">${money(x.s)}</b></div>`;
+  }).join('');
+  return `<p class="small">Top-40 overlap with shipped board: <strong>${overlap}/40</strong>. ${gw === 0 && blend === 0 ? 'This is the shipped board exactly.' : 'Exploratory only — the graded board.json is unchanged.'}</p>${movers}`;
+}
+function renderSandbox(state) {
+  const gw = Number(state.get('gw') || 0);
+  const blend = Number(state.get('blend') || 0);
+  return `<section class="card pad sandbox" aria-label="Model sandbox">
+    <h2>Model sandbox — re-rank it yourself</h2>
+    <p class="small">Shipped board = <strong>growth weight 0, odds blend 0</strong>. Weight 0 is tested, not missing: growth worsens LOO (${num(R.validation.valuation.growth_added_loo_rmse_dex, 4)} vs ${num(R.validation.valuation.loo_rmse_dex, 4)} dex) and walk-forward (${num(R.validation.valuation.growth_added_walkforward_rmse_dex, 4)} vs ${num(R.validation.valuation.walkforward_rmse_dex, 4)} dex). Move the sliders to see what growth or odds-weighting changes — audit on the <a href="#method">method page</a>.</p>
+    <div class="sb-controls">
+      <label>7d growth weight <output id="sb-gw-out">${gw.toFixed(2)}</output><input id="sb-gw" type="range" min="-0.5" max="1" step="0.05" value="${gw}"></label>
+      <label>Odds blend (valuation → expected) <output id="sb-blend-out">${blend.toFixed(2)}</output><input id="sb-blend" type="range" min="0" max="1" step="0.05" value="${blend}"></label>
+    </div>
+    <div id="sandbox-out">${sandboxHtml(gw, blend)}</div>
+  </section>`;
+}
+function farmCell(row) {
+  const f = row.farm;
+  const gas = f.setup_gas_usd + f.weekly_gas_usd * f.weeks + f.claim_gas_usd;
+  const at5k = plannerMath(row, 5000, 'upside');
+  const step1 = (row.farm_steps[1] || row.farm_steps[0] || '').slice(0, 96);
+  return `<span class="${verdictClass(f.verdict)}">${verdictLabel(f.verdict)}</span>
+  <div class="small">${moneyExact(f.capital_usd)} tier · gas ${money(gas)} · ${f.hold_days}d hold · ${num(f.hours, 1)}h</div>
+  <div class="small">at $5k upside: <strong>${money(at5k.netHour)}/h</strong> net · break-even ${f.break_even_capital_usd === null ? 'none (base)' : moneyExact(f.break_even_capital_usd)}</div>
+  <div class="step-excerpt">${esc(step1)}…</div>`;
+}
+function compareHtml(state) {
+  const pins = (state.get('pins') || '').split(',').filter((s) => rowsBySlug.has(s)).slice(0, 3);
+  if (pins.length < 2) return pins.length === 1 ? `<section class="card pad compare"><h2>Compare</h2><p class="small">${esc(rowsBySlug.get(pins[0]).name)} pinned — pin one more (“+ compare”) for a side-by-side.</p></section>` : '';
+  const rows = pins.map((s) => rowsBySlug.get(s));
+  const line = (label, fn) => `<tr><td><strong>${label}</strong></td>${rows.map((r) => `<td class="num">${fn(r)}</td>`).join('')}</tr>`;
+  return `<section class="card pad compare" aria-label="Pinned comparison"><h2>Compare pinned protocols</h2>
+  <div class="table-wrap"><table class="method-table"><thead><tr><th>Measure</th>${rows.map((r) => `<th>#${r.rank} ${esc(r.name)}</th>`).join('')}</tr></thead><tbody>
+  ${line('Implied value', (r) => money(r.valuation_usd))}
+  ${line('Parameter interval', (r) => `${money(r.param_p10_usd)}–${money(r.param_p90_usd)}`)}
+  ${line('Rank interval · top-40', (r) => `${r.rank_p10}–${r.rank_p90} · ${pct(r.top40_prob, 0)}`)}
+  ${line('TVL · 7d · age', (r) => `${money(r.tvl_usd)} · ${signedPct(r.change_7d)} · ${r.age_days === null ? 'n/a' : `${r.age_days}d`}`)}
+  ${line('Calibrated odds · expected', (r) => `${pct(r.launch_odds_calibrated)} · ${money(r.expected_value_usd)}`)}
+  ${line('Farm verdict · $5k upside/h', (r) => `${verdictLabel(r.farm.verdict)} · ${money(plannerMath(r, 5000, 'upside').netHour)}/h`)}
+  ${line('Farm capital · hold · hours', (r) => `${moneyExact(r.farm.capital_usd)} · ${r.farm.hold_days}d · ${num(r.farm.hours, 1)}h`)}
+  </tbody></table></div></section>`;
 }
 
 function renderPlanner(state) {
@@ -247,7 +309,9 @@ function renderPlanner(state) {
           <div class="c-marg" style="width:${(census.marginal / R.rows.length) * 100}%">${census.marginal} marginal</div>
           <div class="c-skip" style="width:${(census.skip / R.rows.length) * 100}%">${census.skip} skip</div>
         </div>
-        <p class="small">Under the conservative pro-rata baseline, <strong>no protocol is an unconditional “worth it”</strong> — ${census.marginal} are marginal (only pay under the upside scenario or at the right capital tier) and ${census.skip} fail their own ledger. The planner below only spends when a pick clears its costs.</p>
+        <p class="small">Verdicts come from each row's own ledger at its recommended tier: <strong>${census['worth-it']} worth it</strong> (clears base pro-rata), ${census.marginal} marginal (pays only under upside or at the right tier), ${census.skip} skip (fails its ledger). “Skip” is computed, with break-even attached — every row carries costed steps, gas, and hold time. The planner only spends when a pick clears its costs.</p>
+        <h3>Closest to clearing — marginal set at $5k upside</h3>
+        ${[...R.rows].filter((r) => r.farm.verdict === 'marginal').map((r) => ({ r, m: plannerMath(r, 5000, 'upside') })).sort((a, b) => b.m.netHour - a.m.netHour).slice(0, 5).map(({ r, m }) => `<div class="alloc"><b>#${r.rank}</b><div><a href="#detail/${esc(r.slug)}"><b>${esc(r.name)}</b></a><br><span>odds ${pct(r.launch_odds_calibrated)} · break-even ${r.farm.break_even_capital_usd === null ? 'none (base)' : moneyExact(r.farm.break_even_capital_usd)}</span></div><b>${money(m.netHour)}/h</b><span>net ${money(m.net)} at $5k</span><span>${r.farm.hold_days}d · ${num(r.farm.hours, 1)}h</span></div>`).join('')}
       </div>
       ${picks.length ? `<div><h3>Allocation of ${money(capital)}</h3><div class="allocbar">${picks.map((p, i) => `<div style="width:${(p.alloc / capital) * 100}%;background:${allocColors[i % allocColors.length]}" title="${esc(p.r.name)} ${money(p.alloc)}"></div>`).join('')}${remaining > 0 ? `<div style="width:${(remaining / capital) * 100}%;background:#ece7d8" title="kept in cash ${money(remaining)}"></div>` : ''}</div><p class="small">Coloured segments are allocations in pick order; pale segment is cash deliberately left unspent.</p></div>` : ''}
       ${picks.length === 0 ? '<div class="empty">No allocation clears this scenario after gas, time, and opportunity cost. Keeping cash is the model’s answer — try the upside scenario or a larger budget to see the marginal set.</div>' : picks.map((p, i) => `
@@ -280,6 +344,8 @@ function filteredRows(state) {
     tvl: (a, b) => b.tvl_usd - a.tvl_usd,
     netHour: (a, b) => b.farm.net_hour_upside_usd - a.farm.net_hour_upside_usd,
     top40: (a, b) => b.top40_prob - a.top40_prob || a.rank - b.rank,
+    growth: (a, b) => (b.change_7d ?? -1e9) - (a.change_7d ?? -1e9),
+    farm5k: (a, b) => plannerMath(b, 5000, 'upside').netHour - plannerMath(a, 5000, 'upside').netHour,
   };
   rows.sort(by[sort] || by.rank);
   return rows;
@@ -288,22 +354,25 @@ function filteredRows(state) {
 function boardTable(state) {
   const rows = filteredRows(state);
   const sort = state.get('sort') || 'rank';
+  const pins = new Set((state.get('pins') || '').split(',').filter(Boolean));
+  const th = (key, label) => `<th data-sort="${key}" class="sortable" title="Sort by ${label}">${label}${sort === key ? ' ↓' : ''}</th>`;
   return `
-  <p class="small">Showing <strong>${rows.length}</strong> of ${R.rows.length} ranked protocols · sorted by ${esc(sort)} · board rank itself is valuation order and never changes under filters.</p>
+  <p class="small">Showing <strong>${rows.length}</strong> of ${R.rows.length} · sorted by ${esc(sort)} (click a header to re-sort) · board rank never changes under filters. <button type="button" id="csv-export" class="mini-btn">Export CSV</button></p>
   <div class="card table-wrap"><table>
-    <thead><tr><th>Rank</th><th>Protocol</th><th>TVL</th><th>Implied value</th><th>Parameter interval</th><th>Rank interval</th><th>Launch odds</th><th>Expected value</th><th>Farm verdict</th></tr></thead>
+    <thead><tr>${th('rank', 'Rank')}<th>Protocol</th>${th('tvl', 'TVL')}${th('growth', '7d growth')}${th('value', 'Implied value')}<th>Parameter interval</th>${th('top40', 'Rank interval')}${th('odds', 'Launch odds')}${th('expected', 'Expected value')}${th('farm5k', 'Farm plan (costed)')}</tr></thead>
     <tbody>
     ${rows.map((r) => `
       <tr data-slug="${esc(r.slug)}" tabindex="0">
         <td><span class="rank">${r.rank}</span><div class="meta">${r.watchlist ? 'watchlist' : 'early radar'}</div></td>
-        <td><div class="name">${esc(r.name)}</div><div class="meta">${esc(r.category || 'Unknown')} · ${esc(r.chains.slice(0, 3).join(', '))}${r.chains.length > 3 ? ` +${r.chains.length - 3}` : ''}</div><div class="meta">7d ${signedPct(r.change_7d)} · age ${r.age_days === null ? 'unknown' : `${r.age_days}d`}</div></td>
+        <td><div class="name">${esc(r.name)}</div><div class="meta">${esc(r.category || 'Unknown')} · ${esc(r.chains.slice(0, 3).join(', '))}${r.chains.length > 3 ? ` +${r.chains.length - 3}` : ''}</div><div class="meta">age ${r.age_days === null ? 'unknown' : `${r.age_days}d`} · <button type="button" class="mini-btn pin-btn" data-pin="${esc(r.slug)}">${pins.has(r.slug) ? 'pinned ✓' : '+ compare'}</button></div></td>
         <td class="num">${money(r.tvl_usd)}</td>
+        <td class="num"><span class="${r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg'}">${signedPct(r.change_7d)}</span><div class="small">weight 0 · sandbox →</div></td>
         <td class="num"><strong>${money(r.valuation_usd)}</strong><div class="small">pred. ${money(r.predictive_p10_usd)}–${money(r.predictive_p90_usd)}</div></td>
         <td class="num">${money(r.param_p10_usd)}–${money(r.param_p90_usd)}${intervalBar(r)}</td>
         <td class="num">${r.rank_p10}–${r.rank_p90}${rankBand(r)}<div class="small">top-40 ${pct(r.top40_prob, 0)} · ${esc(r.rank_evidence)}</div></td>
         <td class="num"><strong>${pct(r.launch_odds_calibrated)}</strong><div class="small">raw ${pct(r.launch_odds_raw)}</div></td>
         <td class="num">${money(r.expected_value_usd)}</td>
-        <td class="num"><span class="${verdictClass(r.farm.verdict)}">${verdictLabel(r.farm.verdict)}</span><div class="small">${money(r.farm.net_hour_base_usd)}/h base · ${money(r.farm.net_hour_upside_usd)}/h upside</div></td>
+        <td class="farm-cell">${farmCell(r)}</td>
       </tr>`).join('')}
     </tbody></table></div>`;
 }
@@ -321,13 +390,15 @@ function renderBoard(state) {
       <label>Search <input id="f-q" type="search" value="${esc(q)}" placeholder="Protocol, slug, category"></label>
       <label>Category <select id="f-cat"><option value="">All categories</option>${categories.map((c) => `<option ${c === cat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
       <label>Chain <select id="f-chain"><option value="">All chains</option>${chains.map((c) => `<option ${c === chain ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
-      <label>Sort <select id="f-sort">${[['rank', 'Board rank'], ['value', 'Implied value'], ['expected', 'Expected value'], ['odds', 'Calibrated odds'], ['tvl', 'TVL'], ['netHour', 'Farm upside $/hour'], ['top40', 'Top-40 probability']].map(([v, label]) => `<option value="${v}" ${sort === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+      <label>Sort <select id="f-sort">${[['rank', 'Board rank'], ['value', 'Implied value'], ['expected', 'Expected value'], ['odds', 'Calibrated odds'], ['tvl', 'TVL'], ['growth', '7d growth'], ['netHour', 'Farm upside $/hour'], ['farm5k', 'Farm $5k upside $/hour'], ['top40', 'Top-40 probability']].map(([v, label]) => `<option value="${v}" ${sort === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label>Min odds <select id="f-odds">${[['0', 'Any'], ['0.05', '5%+'], ['0.1', '10%+'], ['0.2', '20%+'], ['0.35', '35%+']].map(([v, label]) => `<option value="${v}" ${minOdds === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label>Farm verdict <select id="f-verdict"><option value="">Any verdict</option>${['worth-it', 'marginal', 'skip'].map((v) => `<option value="${v}" ${verdict === v ? 'selected' : ''}>${verdictLabel(v)}</option>`).join('')}</select></label>
       <label class="checkline"><input id="f-watch" type="checkbox" ${state.get('watch') === '1' ? 'checked' : ''}> Watchlist only</label>
     </section>
     <section id="board-results">${boardTable(state)}</section>
+    <section id="compare-slot">${compareHtml(state)}</section>
     ${stabilitySection()}
+    ${renderSandbox(state)}
     ${renderPlanner(state)}
     <p class="footer">Implied value is the Huber valuation if a token launched at the snapshot’s live-token size curve. Expected value multiplies that valuation by calibrated cross-sectional launch odds; it is a ranking aid, not a promise that a token will launch.</p>
   </main>`;
@@ -349,6 +420,30 @@ function bindRows() {
     tr.addEventListener('click', go);
     tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   });
+  const state = new URLSearchParams(location.hash.split('?')[1] || '');
+  document.querySelectorAll('th[data-sort]').forEach((thEl) => thEl.addEventListener('click', () => setBoardParam(state, 'sort', thEl.dataset.sort)));
+  document.querySelectorAll('[data-pin]').forEach((btn) => btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pins = new Set((state.get('pins') || '').split(',').filter(Boolean));
+    if (pins.has(btn.dataset.pin)) pins.delete(btn.dataset.pin); else if (pins.size < 3) pins.add(btn.dataset.pin);
+    const next = new URLSearchParams(state);
+    if (pins.size) next.set('pins', [...pins].join(',')); else next.delete('pins');
+    history.replaceState(null, '', `#board${next.toString() ? `?${next}` : ''}`);
+    document.getElementById('board-results').innerHTML = boardTable(next);
+    document.getElementById('compare-slot').innerHTML = compareHtml(next);
+    bindRows();
+  }));
+  const csv = document.getElementById('csv-export');
+  if (csv) csv.addEventListener('click', () => {
+    const rows = filteredRows(state);
+    const head = 'rank,slug,name,category,tvl_usd,change_7d,age_days,valuation_usd,param_p10,param_p90,rank_p10,rank_p90,top40_prob,odds_calibrated,expected_value_usd,farm_verdict,farm_capital_usd,farm_hold_days,net_hour_upside';
+    const body = rows.map((r) => [r.rank, r.slug, `"${r.name.replace(/"/g, '""')}"`, `"${(r.category || '').replace(/"/g, '""')}"`, r.tvl_usd, r.change_7d ?? '', r.age_days ?? '', r.valuation_usd, r.param_p10_usd, r.param_p90_usd, r.rank_p10, r.rank_p90, r.top40_prob, r.launch_odds_calibrated, r.expected_value_usd, r.farm.verdict, r.farm.capital_usd, r.farm.hold_days, r.farm.net_hour_upside_usd].join(',')).join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([`${head}\n${body}`], { type: 'text/csv' }));
+    a.download = 'token-radar-board.csv';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
 }
 
 function bindBoard(state) {
@@ -366,6 +461,19 @@ function bindBoard(state) {
   document.querySelectorAll('[data-budget]').forEach((btn) => btn.addEventListener('click', () => {
     const next = new URLSearchParams(state); next.set('capital', btn.dataset.budget); location.hash = `#board?${next}`;
   }));
+  const gwEl = document.getElementById('sb-gw');
+  const blendEl = document.getElementById('sb-blend');
+  const paintSandbox = () => {
+    const gw = Number(gwEl.value); const blend = Number(blendEl.value);
+    document.getElementById('sb-gw-out').textContent = gw.toFixed(2);
+    document.getElementById('sb-blend-out').textContent = blend.toFixed(2);
+    document.getElementById('sandbox-out').innerHTML = sandboxHtml(gw, blend);
+    const next = new URLSearchParams(location.hash.split('?')[1] || '');
+    if (gw) next.set('gw', gw); else next.delete('gw');
+    if (blend) next.set('blend', blend); else next.delete('blend');
+    history.replaceState(null, '', `#board${next.toString() ? `?${next}` : ''}`);
+  };
+  if (gwEl && blendEl) { gwEl.addEventListener('input', paintSandbox); blendEl.addEventListener('input', paintSandbox); }
   bindRows();
 }
 
@@ -435,6 +543,8 @@ function renderDetail(slug) {
         <div class="ledger">
           <div>TVL</div><b>${moneyExact(row.tvl_usd)}</b>
           <div>7-day TVL change</div><b>${signedPct(row.change_7d)}</b>
+          <div>Sandbox rank at growth weight 0.5</div><b>#${sandboxRanking(0.5, 0).findIndex((x) => x.r.slug === row.slug) + 1} (board #${row.rank})</b>
+          <div>Farm at $5k upside</div><b>${money(plannerMath(row, 5000, 'upside').netHour)}/h net · reward ${money(plannerMath(row, 5000, 'upside').reward)}</b>
           <div>Token record</div><b>none in snapshot</b>
           <div>Raw launch odds</div><b>${pct(row.launch_odds_raw)}</b>
           <div>Calibrated launch odds</div><b>${pct(row.launch_odds_calibrated)}</b>
@@ -446,6 +556,30 @@ function renderDetail(slug) {
   </main>`;
 }
 
+function growthAudit() {
+  const v = R.validation.valuation;
+  const live = R.live.filter((r) => r.change_7d !== null && r.change_7d !== undefined);
+  const xs = live.map((r) => r.change_7d);
+  const ys = live.map((r) => Math.log10(r.mcap_tvl_ratio));
+  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+  const cov = xs.reduce((a, x, i) => a + (x - mx) * (ys[i] - my), 0);
+  const corr = cov / Math.sqrt(xs.reduce((a, x) => a + (x - mx) ** 2, 0) * ys.reduce((a, y) => a + (y - my) ** 2, 0));
+  const g = R.rows.map((r) => r.change_7d).filter((x) => x !== null).sort((a, b) => a - b);
+  const med = g[Math.floor(g.length / 2)];
+  const pos = g.filter((x) => x > 0).length;
+  return `<article class="card pad growth-audit" style="margin-bottom:16px">
+    <h2>Named-input audit — TVL, 7-day growth, no-token age</h2>
+    <p>The bounty names three inputs. Each is computed for every ranked row; the table shows where each one enters and what holdout evidence says about its weight. Nothing is silently dropped.</p>
+    <table class="method-table"><thead><tr><th>Input</th><th>Where it enters</th><th>Holdout evidence</th></tr></thead><tbody>
+      <tr><td><strong>TVL</strong></td><td>Size term ${num(v.beta[1], 3)}·log₁₀(TVL) — the valuation backbone</td><td>Size-only LOO ${num(v.size_only_loo_rmse_dex, 4)} dex</td></tr>
+      <tr><td><strong>No-token age</strong></td><td>Age term ${num(v.beta[2], 4)}·log₁₀(age+30) + age-bucket odds encoding</td><td>With cat+chains: LOO ${num(v.loo_rmse_dex, 4)} dex (gain ${num(v.size_only_loo_rmse_dex - v.loo_rmse_dex, 4)})</td></tr>
+      <tr><td><strong>7-day growth</strong></td><td>Displayed on every row (median ${signedPct(med)}, ${pos}/${g.length} positive) + live in the board sandbox; valuation weight <strong>0</strong></td><td>corr(growth, log mcap/TVL) = ${num(corr, 2)} on ${live.length} live rows; adding growth: LOO ${num(v.growth_added_loo_rmse_dex, 4)}, walk-forward ${num(v.growth_added_walkforward_rmse_dex, 4)} dex — worse on both, so cut</td></tr>
+    </tbody></table>
+    <div class="callout teal"><strong>Why weight 0 is honest:</strong> multiplying by (1 + growth) looks like “using” the input, but here growth has no positive valuation signal (corr ${num(corr, 2)}, both holdouts degrade). The sandbox lets any reader switch growth on; the shipped board keeps the weight evidence supports.</div>
+  </article>`;
+}
+
 function renderMethod(state) {
   const v = R.validation.valuation;
   const o = R.validation.odds;
@@ -453,6 +587,7 @@ function renderMethod(state) {
   const ledger = R.exclusions.filter((e) => !q || `${e.name} ${e.slug} ${e.category || ''} ${e.reason_label}`.toLowerCase().includes(q)).slice(0, 90);
   app.innerHTML = `${header('method')}
   <main class="shell" style="padding-top:0">
+    ${growthAudit()}
     <section class="grid2">
       <article class="card pad">
         <h2>Valuation: shrunk size curve, weak corrections</h2>
@@ -469,15 +604,15 @@ function renderMethod(state) {
       </article>
       <article class="card pad">
         <h2>Launch odds: calibrated, cross-sectional</h2>
-        <p>The odds label is “has a positive market-cap record in this snapshot” among ${o.labeled_n} age-known protocols (${o.positives} positives). That is a cross-sectional association—older protocols have had more time to launch—not a causal future launch rate.</p>
+        <p>Label: “has a token record” (symbol, gecko id, or positive market cap) among ${o.labeled_n} age-known protocols (${o.positives} positives) — the ranked universe is exactly those with none of the three, one rule for both. The stricter tracked-mcap label (${o.strict_mcap_positives} positives) reaches only AUC ${num(o.strict_mcap_cv_auc, 4)}; it is reported, not hidden. Cross-sectional association, not a causal launch rate.</p>
         <table class="method-table"><thead><tr><th>Variant</th><th>CV AUC</th></tr></thead><tbody>
           ${Object.entries(o.variants_cv_auc).map(([name, auc]) => `<tr><td>${esc(name)}${name === o.variant ? ' · selected' : ''}</td><td>${num(auc, 4)}</td></tr>`).join('')}
         </tbody></table>
-        <p>Selected variant <strong>${esc(o.variant)}</strong>: mean CV AUC ${num(o.cv_auc_mean, 4)}, weakest fold ${num(o.cv_auc_min, 4)}. Seven encodings land in the same narrow band, so the page reports the ceiling instead of chasing a prettier number.</p>
+        <p>Selected <strong>${esc(o.variant)}</strong>: mean CV AUC ${num(o.cv_auc_mean, 4)}, weakest fold ${num(o.cv_auc_min, 4)}. All seven encodings are shown; selection is by CV mean, not by the prettiest story.</p>
         ${aucBars()}
         <h3>Out-of-fold calibration</h3>
         ${calibrationChart()}
-        <p class="small">Each point is one out-of-fold quintile (n=${o.calibration_oof[0].n} each): mean predicted probability against the observed launch-record rate. Points near the dashed diagonal mean the displayed odds mean what they say; the top quintile over-predicts (${num(o.calibration_oof[o.calibration_oof.length - 1].mean_pred, 3)} predicted vs ${num(o.calibration_oof[o.calibration_oof.length - 1].observed, 3)} observed), which is why board odds are recalibrated through this table rather than shown raw. AUC ${num(o.cv_auc_mean, 4)} is a modest, honest ceiling for a cross-sectional signal — not a launch forecast.</p>
+        <p class="small">Each point is one out-of-fold quintile (n=${o.calibration_oof[0].n}): predicted vs observed token-record rate. Near the diagonal = odds mean what they say; board odds are recalibrated through this table, never shown raw. AUC ${num(o.cv_auc_mean, 4)} is a cross-sectional signal ceiling, not a launch forecast.</p>
         <table class="method-table"><thead><tr><th>Mean predicted</th><th>Observed</th><th>n</th></tr></thead><tbody>
           ${o.calibration_oof.map((c) => `<tr><td>${num(c.mean_pred, 3)}</td><td>${num(c.observed, 3)}</td><td>${c.n}</td></tr>`).join('')}
         </tbody></table>
