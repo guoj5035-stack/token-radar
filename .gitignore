@@ -1,9 +1,1 @@
-out/
-out-test/
-out-final/
-out-final-2/
-node_modules/
-.DS_Store
-out-v2/
-out-v2b/
-out-v3/
+out*/
