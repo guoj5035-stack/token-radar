@@ -162,16 +162,22 @@ export interface RadarData {
       strict_mcap_positives: number;
       brier_oof: number;
       brier_base_rate: number;
+      ladder: { term: string; brier_cv: number; auc_cv: number; brier_wf: number; auc_wf: number; status: string }[];
+      record_table: { bucket: string; n: number; recorded_pct: number }[];
+      terms_kept: number;
+      terms_tested: number;
     };
   };
   evidence: {
-    valuation_terms: { term: string; loo_rmse_dex: number; walkforward_rmse_dex: number; median_miss_x: number; status: string }[];
+    valuation_terms: { term: string; loo_rmse_dex: number; walkforward_rmse_dex: number; median_miss_x: number; walkforward_median_miss_x: number; status: string }[];
     median_loo_miss_x: number;
     flat_median_miss_x: number;
     band_coverage: { stated: number; measured_walkforward: number; half_width_dex: number }[];
+    loo_band_coverage: { stated: number; measured_loo: number; half_width_dex: number }[];
     within_x3_walkforward: number;
     terms_kept: number;
     terms_tested: number;
+    size_curve: { intercept: number; slope: number; q80_dex: number };
   };
   peers: Record<string, { name: string; category: string | null; tvl_usd: number; mcap_usd: number; cap_tvl: number; heldout_pred_usd: number; miss_x: number }[]>;
   accounting: {
@@ -450,7 +456,7 @@ function r2FromPreds(y: Float64Array, preds: number[]): number {
   return 1 - ssRes / ssTot;
 }
 
-function walkForwardRmse(rows: SnapshotProtocol[], asOf: string, cfg: string[], cats: string[], lambda: number, estimator: string): number {
+function walkForwardErrs(rows: SnapshotProtocol[], asOf: string, cfg: string[], cats: string[], lambda: number, estimator: string): number[] {
   const sorted = rows
     .filter((r) => ageDays(asOf, r.listed_at) !== null)
     .sort((a, b) => (ageDays(asOf, b.listed_at) ?? 0) - (ageDays(asOf, a.listed_at) ?? 0));
@@ -462,7 +468,11 @@ function walkForwardRmse(rows: SnapshotProtocol[], asOf: string, cfg: string[], 
     const beta = fitDesign(train, lambda, estimator);
     for (let i = 0; i < test.n; i++) errs.push(test.y[i]! - predict(beta, test, i));
   }
-  return rmse(errs);
+  return errs;
+}
+
+function walkForwardRmse(rows: SnapshotProtocol[], asOf: string, cfg: string[], cats: string[], lambda: number, estimator: string): number {
+  return rmse(walkForwardErrs(rows, asOf, cfg, cats, lambda, estimator));
 }
 
 // ---------- launch odds ----------
@@ -648,6 +658,100 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
     raw.set(r.slug, round(p, 4));
     calibrated.set(r.slug, round(recal(p), 4));
   });
+  // v5 evidence: odds term ladder (both-tests survival rule) + the empirical
+  // record behind the odds, by no-token age bucket.
+  const ladFeatures = (rows: SnapshotProtocol[], step: number, placebo: boolean): { x: Float64Array; p: number } => {
+    const feats = rows.map((r, i) => {
+      const src = placebo ? rows[(i + 37) % rows.length]! : r;
+      const la = Math.log10((ageDays(snapshot.as_of, src.listed_at) ?? 365) + 30);
+      const lt = Math.log10(Math.max(1, r.tvl_usd));
+      const x = [1];
+      if (step >= 1) x.push(la);
+      if (step >= 2) for (const c of cats) x.push((r.category ?? 'Unknown') === c ? 1 : 0);
+      if (step >= 3) x.push(lt);
+      if (step >= 4) x.push(r.chains.length);
+      if (step >= 5) x.push(la * la, Math.max(0, la - 2.7), Math.max(0, la - 2.3));
+      return x;
+    });
+    const p = feats[0]?.length ?? 0;
+    const x = new Float64Array(rows.length * p);
+    feats.forEach((row, i) => row.forEach((v, j) => (x[i * p + j] = v)));
+    return { x, p };
+  };
+  const brierOf = (scores: number[], yy: number[]): number => scores.reduce((a, s, i) => a + (s - yy[i]!) * (s - yy[i]!), 0) / Math.max(1, scores.length);
+  const ladEval = (step: number, placebo: boolean) => {
+    const rng = mulberry32(42);
+    const briers: number[] = [];
+    const aucs: number[] = [];
+    for (let rep = 0; rep < 5; rep++) {
+      const idx = Array.from({ length: labeled.length }, (_, i) => i);
+      for (let i = idx.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        [idx[i], idx[j]] = [idx[j]!, idx[i]!];
+      }
+      const folds = Array.from({ length: 5 }, (_, f) => idx.filter((_, k) => k % 5 === f));
+      for (const fold of folds) {
+        const test = new Set(fold);
+        const trainIdx = idx.filter((i) => !test.has(i));
+        const train = ladFeatures(trainIdx.map((i) => labeled[i]!), step, placebo);
+        const testD = ladFeatures(fold.map((i) => labeled[i]!), step, placebo);
+        const b = logisticFit(train.x, new Float64Array(trainIdx.map((i) => y[i]!)), trainIdx.length, train.p);
+        const scores = fold.map((_, k) => oddsProbability(b, testD.x, k, testD.p));
+        briers.push(brierOf(scores, fold.map((i) => y[i]!)));
+        aucs.push(auc(scores, fold.map((i) => y[i]!)));
+      }
+    }
+    const sorted = labeled
+      .map((r, i) => ({ r, i }))
+      .sort((a, b) => (ageDays(snapshot.as_of, b.r.listed_at) ?? 0) - (ageDays(snapshot.as_of, a.r.listed_at) ?? 0));
+    const wfScores: number[] = [];
+    const wfY: number[] = [];
+    for (const cut of [0.65]) {
+      const n = Math.floor(sorted.length * cut);
+      const trainPart = sorted.slice(0, n);
+      const testPart = sorted.slice(n);
+      const train = ladFeatures(trainPart.map((s) => s.r), step, placebo);
+      const testD = ladFeatures(testPart.map((s) => s.r), step, placebo);
+      const b = logisticFit(train.x, new Float64Array(trainPart.map((s) => y[s.i]!)), trainPart.length, train.p);
+      testPart.forEach((s, k) => {
+        wfScores.push(oddsProbability(b, testD.x, k, testD.p));
+        wfY.push(y[s.i]!);
+      });
+    }
+    return {
+      brier_cv: round(briers.reduce((a, v) => a + v, 0) / briers.length, 4),
+      auc_cv: round(aucs.reduce((a, v) => a + v, 0) / aucs.length, 4),
+      brier_wf: round(brierOf(wfScores, wfY), 4),
+      auc_wf: round(auc(wfScores, wfY), 4),
+    };
+  };
+  const ladNames = ['Base rate of peers', '+ No-token age', '+ Category', '+ Size (ln TVL)', '+ Chain count', '+ Age spline (shipped)', "Placebo: another peer's age"];
+  const ladRaw = ladNames.map((term, i) => ({ term, ...ladEval(Math.min(i, 5), i === 6) }));
+  let bestBrierCv = Infinity;
+  let bestBrierWf = Infinity;
+  const oddsLadder = ladRaw.map((s, i) => {
+    let status: string;
+    if (i === 0) status = 'baseline';
+    else if (s.brier_cv < bestBrierCv && s.brier_wf < bestBrierWf) status = 'kept';
+    else status = i === 6 ? 'rejected' : 'not kept';
+    if (status === 'baseline' || status === 'kept') {
+      bestBrierCv = Math.min(bestBrierCv, s.brier_cv);
+      bestBrierWf = Math.min(bestBrierWf, s.brier_wf);
+    }
+    return { ...s, status };
+  });
+  const recordTable = [
+    { bucket: '0 to 1 yr', lo: 0, hi: 365 },
+    { bucket: '1 to 2 yr', lo: 365, hi: 730 },
+    { bucket: '2 to 3 yr', lo: 730, hi: 1095 },
+    { bucket: '3 yr or more', lo: 1095, hi: Infinity },
+  ].map((b) => {
+    const rowsIn = labeled.filter((r) => {
+      const a = ageDays(snapshot.as_of, r.listed_at) ?? -1;
+      return a >= b.lo && a < b.hi;
+    });
+    return { bucket: b.bucket, n: rowsIn.length, recorded_pct: round(rowsIn.filter((r) => hasTokenRecord(r)).length / Math.max(1, rowsIn.length), 3) };
+  });
   return {
     raw,
     calibrated,
@@ -663,6 +767,10 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
       strict_mcap_positives: yStrict.reduce((a, b) => a + b, 0),
       brier_oof: round(pairs.reduce((a, v) => a + (v.p - v.y) * (v.p - v.y), 0) / Math.max(1, pairs.length), 4),
       brier_base_rate: round((() => { const m = y.reduce((a, b) => a + b, 0) / Math.max(1, y.length); return y.reduce((a, v) => a + (m - v) * (m - v), 0) / Math.max(1, y.length); })(), 4),
+      ladder: oddsLadder,
+      record_table: recordTable,
+      terms_kept: oddsLadder.filter((t) => t.status === 'kept').length,
+      terms_tested: oddsLadder.length - 1,
     },
   };
 }
@@ -831,36 +939,40 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const d = design(rows, snapshot.as_of, cfg, cats);
     const preds = looPredictions(d, lambda, estimator);
     const errs = preds.map((p, i) => d.y[i]! - p);
+    const wfErrs = walkForwardErrs(rows, snapshot.as_of, cfg, cats, lambda, estimator);
     return {
       loo_rmse_dex: round(rmse(errs), 4),
-      walkforward_rmse_dex: round(walkForwardRmse(rows, snapshot.as_of, cfg, cats, lambda, estimator), 4),
+      walkforward_rmse_dex: round(rmse(wfErrs), 4),
       median_miss_x: round(10 ** median(errs.map(Math.abs)), 2),
+      walkforward_median_miss_x: round(10 ** median(wfErrs.map(Math.abs)), 2),
     };
   };
   const flatLooErrs = liveTraining.map((_, i) => trainDesign.y[i]! - median([...trainDesign.y].filter((_, k) => k !== i)));
+  const flatWfErrs = (() => {
+    const sorted = liveTraining.filter((r) => ageDays(snapshot.as_of, r.listed_at) !== null)
+      .sort((a, b) => (ageDays(snapshot.as_of, b.listed_at) ?? 0) - (ageDays(snapshot.as_of, a.listed_at) ?? 0));
+    const errs: number[] = [];
+    for (const cut of [0.5, 0.65, 0.8]) {
+      const n = Math.floor(sorted.length * cut);
+      const m = median(sorted.slice(0, n).map((r) => Math.log10(r.mcap_usd!)));
+      for (const r of sorted.slice(n)) errs.push(Math.log10(r.mcap_usd!) - m);
+    }
+    return errs;
+  })();
   const flatStep = {
     loo_rmse_dex: round(rmse(flatLooErrs), 4),
-    walkforward_rmse_dex: round(rmse((() => {
-      const sorted = liveTraining.filter((r) => ageDays(snapshot.as_of, r.listed_at) !== null)
-        .sort((a, b) => (ageDays(snapshot.as_of, b.listed_at) ?? 0) - (ageDays(snapshot.as_of, a.listed_at) ?? 0));
-      const errs: number[] = [];
-      for (const cut of [0.5, 0.65, 0.8]) {
-        const n = Math.floor(sorted.length * cut);
-        const m = median(sorted.slice(0, n).map((r) => Math.log10(r.mcap_usd!)));
-        for (const r of sorted.slice(n)) errs.push(Math.log10(r.mcap_usd!) - m);
-      }
-      return errs;
-    })()), 4),
+    walkforward_rmse_dex: round(rmse(flatWfErrs), 4),
     median_miss_x: round(10 ** median(flatLooErrs.map(Math.abs)), 2),
+    walkforward_median_miss_x: round(10 ** median(flatWfErrs.map(Math.abs)), 2),
   };
   const rotated = liveTraining.map((r, i) => ({ ...r, change_7d: liveTraining[(i + 37) % liveTraining.length]!.change_7d }));
-  const ladderRaw: { term: string; loo_rmse_dex: number; walkforward_rmse_dex: number; median_miss_x: number }[] = [
+  const ladderRaw: { term: string; loo_rmse_dex: number; walkforward_rmse_dex: number; median_miss_x: number; walkforward_median_miss_x: number }[] = [
     { term: 'Flat median multiple', ...flatStep },
     { term: 'Size curve (ln TVL)', ...ladderStep([], 0, 'ridge') },
     { term: '+ Category (shrunk)', ...ladderStep(['cat'], VALUATION_LAMBDA, 'huber') },
     { term: '+ Chain count', ...ladderStep(['cat', 'chains'], VALUATION_LAMBDA, 'huber') },
-    { term: '+ No-token age', loo_rmse_dex: round(rmse(looErrs), 4), walkforward_rmse_dex: round(walkForwardRmse(liveTraining, snapshot.as_of, selectedCfg, cats, VALUATION_LAMBDA, 'huber'), 4), median_miss_x: round(10 ** median(absLoo), 2) },
-    { term: '+ 7-day growth', loo_rmse_dex: round(rmse(growthLoo.map((p, i) => growthDesign.y[i]! - p)), 4), walkforward_rmse_dex: round(walkForwardRmse(liveTraining, snapshot.as_of, ['cat', 'change', 'age', 'chains'], cats, VALUATION_LAMBDA, 'huber'), 4), median_miss_x: round(10 ** median(growthLoo.map((p, i) => Math.abs(growthDesign.y[i]! - p))), 2) },
+    { term: '+ No-token age', loo_rmse_dex: round(rmse(looErrs), 4), walkforward_rmse_dex: round(walkForwardRmse(liveTraining, snapshot.as_of, selectedCfg, cats, VALUATION_LAMBDA, 'huber'), 4), median_miss_x: round(10 ** median(absLoo), 2), walkforward_median_miss_x: round(10 ** median(walkForwardErrs(liveTraining, snapshot.as_of, selectedCfg, cats, VALUATION_LAMBDA, 'huber').map(Math.abs)), 2) },
+    { term: '+ 7-day growth', loo_rmse_dex: round(rmse(growthLoo.map((p, i) => growthDesign.y[i]! - p)), 4), walkforward_rmse_dex: round(walkForwardRmse(liveTraining, snapshot.as_of, ['cat', 'change', 'age', 'chains'], cats, VALUATION_LAMBDA, 'huber'), 4), median_miss_x: round(10 ** median(growthLoo.map((p, i) => Math.abs(growthDesign.y[i]! - p))), 2), walkforward_median_miss_x: round(10 ** median(walkForwardErrs(liveTraining, snapshot.as_of, ['cat', 'change', 'age', 'chains'], cats, VALUATION_LAMBDA, 'huber').map(Math.abs)), 2) },
     { term: "Placebo: another row's growth", ...ladderStep(['cat', 'change', 'age', 'chains'], VALUATION_LAMBDA, 'huber', rotated) },
   ];
   // Survival rule (stated on the page): a term is kept only if it lowers
@@ -897,6 +1009,17 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       within_x3: round(testErrs.filter((e) => e <= Math.log10(3)).length / Math.max(1, testErrs.length), 3),
     };
   })();
+  // Conformal leave-one-out band coverage: each comp's band width comes from
+  // the other comps' LOO residuals only, so the measured coverage is honest.
+  const looBandCoverage = [0.5, 0.8].map((q) => {
+    let covered = 0;
+    for (let i = 0; i < absLoo.length; i++) {
+      const others = absLoo.filter((_, k) => k !== i).sort((a, b) => a - b);
+      if (absLoo[i]! <= percentile(others, q)) covered++;
+    }
+    return { stated: q, measured_loo: round(covered / Math.max(1, absLoo.length), 3), half_width_dex: round(percentile(absLoo, q), 3) };
+  });
+  const sizeBeta = fitDesign(sizeDesign, 0, 'ridge');
 
   const universeDesign = design(universe, snapshot.as_of, selectedCfg, cats);
   const pointLog = universe.map((_, i) => predict(beta, universeDesign, i));
@@ -1124,9 +1247,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       median_loo_miss_x: round(10 ** median(absLoo), 2),
       flat_median_miss_x: flatStep.median_miss_x,
       band_coverage: bandCoverage.bands,
+      loo_band_coverage: looBandCoverage,
       within_x3_walkforward: bandCoverage.within_x3,
       terms_kept: valuationTerms.filter((t) => t.status === 'kept').length,
       terms_tested: valuationTerms.length - 1,
+      size_curve: { intercept: round(sizeBeta[0]!, 4), slope: round(sizeBeta[1]!, 4), q80_dex: round(q80, 3) },
     },
     peers,
     accounting,
