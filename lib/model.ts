@@ -161,7 +161,11 @@ export interface RadarData {
       strict_mcap_cv_auc: number;
       strict_mcap_positives: number;
       brier_oof: number;
+      brier_wf: number;
+      auc_wf: number;
       brier_base_rate: number;
+      gate: { passed: boolean; baseline_brier_cv: number; baseline_auc_cv: number; baseline_brier_wf: number; baseline_auc_wf: number };
+      leakage_audit: { mcap_feature_auc_cv: number; mcap_feature_brier_cv: number; in_sample_auc: number; in_sample_brier: number };
       ladder: { term: string; brier_cv: number; auc_cv: number; brier_wf: number; auc_wf: number; status: string }[];
       record_table: { bucket: string; n: number; recorded_pct: number }[];
       terms_kept: number;
@@ -476,7 +480,7 @@ function walkForwardRmse(rows: SnapshotProtocol[], asOf: string, cfg: string[], 
 }
 
 // ---------- launch odds ----------
-function logisticFit(x: Float64Array, y: Float64Array, n: number, p: number): Float64Array {
+function logisticFit(x: Float64Array, y: Float64Array, n: number, p: number, l2 = 0): Float64Array {
   const beta = new Float64Array(p);
   for (let iter = 0; iter < 60; iter++) {
     const g = new Float64Array(p);
@@ -495,7 +499,8 @@ function logisticFit(x: Float64Array, y: Float64Array, n: number, p: number): Fl
     }
     for (let j = 0; j < p; j++) {
       for (let k = j + 1; k < p; k++) h[k * p + j] = h[j * p + k]!;
-      h[j * p + j] += 1e-4;
+      h[j * p + j] += 1e-4 + (j === 0 ? 0 : l2);
+      if (j > 0) g[j] -= l2 * beta[j]!;
     }
     const step = solveSpd(h, g, p);
     let maxStep = 0;
@@ -554,7 +559,9 @@ function oddsDesign(rows: SnapshotProtocol[], asOf: string, variant: string, cat
     const la = Math.log10((ageDays(asOf, r.listed_at) ?? 365) + 30);
     const lt = Math.log10(Math.max(1, r.tvl_usd));
     const x = [1, la, lt, r.chains.length];
-    if (variant === 'spline') x.push(la * la, Math.max(0, la - 2.7), Math.max(0, la - 2.3));
+    if (variant === 'spline' || variant === 'spline_ridge') x.push(la * la, Math.max(0, la - 2.7), Math.max(0, la - 2.3));
+    if (variant === 'hinge27') x.push(Math.max(0, la - 2.7));
+    if (variant === 'quad') x.push(la * la);
     if (catRateVariants.has(variant)) {
       const cr = enc?.cat.get(r.category ?? 'Unknown') ?? 0.3;
       x.push(cr);
@@ -592,7 +599,17 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
   const labeled = snapshot.protocols.filter((r) => ageDays(snapshot.as_of, r.listed_at) !== null);
   const y = labeled.map((r) => (hasTokenRecord(r) ? 1 : 0));
   const yStrict = labeled.map((r) => (isLiveTraining(r) ? 1 : 0));
-  const variants = ['base', 'spline', 'catrate', 'catrate_shrink', 'catrate_spline', 'agebucket', 'tvlq'];
+  const variants = ['base', 'spline', 'spline_ridge', 'hinge27', 'quad', 'catrate', 'catrate_shrink', 'catrate_spline', 'agebucket', 'tvlq'];
+  const l2Of = (variant: string): number => (variant === 'spline_ridge' ? 0.3 : 0);
+  const brierOf = (scores: number[], yy: number[]): number => scores.reduce((a, s, i) => a + (s - yy[i]!) * (s - yy[i]!), 0) / Math.max(1, scores.length);
+  const shuffledIdx = (rng: () => number, n: number): number[] => {
+    const idx = Array.from({ length: n }, (_, i) => i);
+    for (let i = idx.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [idx[i], idx[j]] = [idx[j]!, idx[i]!];
+    }
+    return idx;
+  };
   const cvForLabel = (yy: number[]): Map<string, { aucs: number[]; oof: Map<number, number> }> => {
   const results = new Map<string, { aucs: number[]; oof: Map<number, number> }>();
   for (const variant of variants) {
@@ -600,11 +617,7 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
     const aucs: number[] = [];
     const oof = new Map<number, number>();
     for (let rep = 0; rep < 5; rep++) {
-      const idx = Array.from({ length: labeled.length }, (_, i) => i);
-      for (let i = idx.length - 1; i > 0; i--) {
-        const j = Math.floor(rng() * (i + 1));
-        [idx[i], idx[j]] = [idx[j]!, idx[i]!];
-      }
+      const idx = shuffledIdx(rng, labeled.length);
       const folds = Array.from({ length: 5 }, (_, f) => idx.filter((_, k) => k % 5 === f));
       for (const fold of folds) {
         const test = new Set(fold);
@@ -612,7 +625,7 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
         const enc = oddsEncodings(labeled, snapshot.as_of, yy, trainIdx, variant);
         const train = oddsDesign(trainIdx.map((i) => labeled[i]!), snapshot.as_of, variant, cats, enc);
         const testD = oddsDesign(fold.map((i) => labeled[i]!), snapshot.as_of, variant, cats, enc);
-        const beta = logisticFit(train.x, new Float64Array(trainIdx.map((i) => yy[i]!)), trainIdx.length, train.p);
+        const beta = logisticFit(train.x, new Float64Array(trainIdx.map((i) => yy[i]!)), trainIdx.length, train.p, l2Of(variant));
         const scores = fold.map((_, k) => oddsProbability(beta, testD.x, k, testD.p));
         aucs.push(auc(scores, fold.map((i) => yy[i]!)));
         if (rep === 0) fold.forEach((idxValue, k) => oof.set(idxValue, scores[k]!));
@@ -627,19 +640,25 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
   const meanAuc = (v: string): number => results.get(v)!.aucs.reduce((a, b) => a + b, 0) / results.get(v)!.aucs.length;
   const strictMeanAuc = (v: string): number => strictResults.get(v)!.aucs.reduce((a, b) => a + b, 0) / strictResults.get(v)!.aucs.length;
   const strictBestAuc = Math.max(...variants.map(strictMeanAuc));
-  const bestVariant = variants.reduce((best, v) => (meanAuc(v) > meanAuc(best) ? v : best), variants[0]!);
-  const best = results.get(bestVariant)!;
-  const pairs = [...best.oof.entries()].map(([i, p]) => ({ p, y: y[i]! })).sort((a, b) => a.p - b.p);
-  const calibration = Array.from({ length: 5 }, (_, k) => {
-    const chunk = pairs.slice(Math.floor((k * pairs.length) / 5), Math.floor(((k + 1) * pairs.length) / 5));
-    return {
-      mean_pred: round(chunk.reduce((a, v) => a + v.p, 0) / Math.max(1, chunk.length), 3),
-      observed: round(chunk.reduce((a, v) => a + v.y, 0) / Math.max(1, chunk.length), 3),
-      n: chunk.length,
-    };
-  });
-  const recal = (p: number): number => {
-    const pts = [{ x: 0, y: 0 }, ...calibration.map((c) => ({ x: c.mean_pred, y: c.observed })), { x: 1, y: 1 }];
+
+  // Quintile recalibration map from (score, outcome) pairs: piecewise-linear
+  // through the five OOF quintile means, anchored at (0,0) and (1,1).
+  const recalPts = (pairs: { p: number; y: number }[]): { x: number; y: number }[] => {
+    const sorted = [...pairs].sort((a, b) => a.p - b.p);
+    const pts = [{ x: 0, y: 0 }];
+    for (let k = 0; k < 5; k++) {
+      const chunk = sorted.slice(Math.floor((k * sorted.length) / 5), Math.floor(((k + 1) * sorted.length) / 5));
+      if (chunk.length > 0) {
+        pts.push({
+          x: chunk.reduce((a, v) => a + v.p, 0) / chunk.length,
+          y: chunk.reduce((a, v) => a + v.y, 0) / chunk.length,
+        });
+      }
+    }
+    pts.push({ x: 1, y: 1 });
+    return pts;
+  };
+  const applyRecal = (pts: { x: number; y: number }[], p: number): number => {
     for (let i = 0; i < pts.length - 1; i++) {
       const a = pts[i]!;
       const b = pts[i + 1]!;
@@ -647,19 +666,175 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
     }
     return p;
   };
-  const encAll = oddsEncodings(labeled, snapshot.as_of, y, labeled.map((_, i) => i), bestVariant);
-  const all = oddsDesign(labeled, snapshot.as_of, bestVariant, cats, encAll);
-  const betaAll = logisticFit(all.x, new Float64Array(y), labeled.length, all.p);
-  const universeDesign = oddsDesign(universe, snapshot.as_of, bestVariant, cats, encAll);
+
+  // v6: the shipped odds are an ensemble of four age shapes, adopted only
+  // if it beats the previous single spline on Brier AND AUC on BOTH the
+  // repeated-CV fold and the age walk-forward fold (nested recalibration:
+  // each member's recalibration map is fitted on inner OOF of the training
+  // fold only). The gate is evaluated here, in the shipped code.
+  interface OddsMember { variant: string; l2: number }
+  const fitMember = (member: OddsMember, trainIdx: number[], rows: SnapshotProtocol[]): number[] => {
+    const enc = oddsEncodings(labeled, snapshot.as_of, y, trainIdx, member.variant);
+    const train = oddsDesign(trainIdx.map((i) => labeled[i]!), snapshot.as_of, member.variant, cats, enc);
+    const beta = logisticFit(train.x, new Float64Array(trainIdx.map((i) => y[i]!)), trainIdx.length, train.p, member.l2);
+    const d = oddsDesign(rows, snapshot.as_of, member.variant, cats, enc);
+    return rows.map((_, k) => oddsProbability(beta, d.x, k, d.p));
+  };
+  const memberScores = (member: OddsMember, trainIdx: number[], testIdx: number[]): { raw: number[]; recal: number[] } => {
+    const raw = fitMember(member, trainIdx, testIdx.map((i) => labeled[i]!));
+    const innerIdx = shuffledIdx(mulberry32(7), trainIdx.length);
+    const oof = new Map<number, number>();
+    for (let f = 0; f < 5; f++) {
+      const foldLocal = innerIdx.filter((_, k) => k % 5 === f);
+      const testLocal = new Set(foldLocal);
+      const trIdx = trainIdx.filter((_, k) => !testLocal.has(k));
+      const teIdx = foldLocal.map((k) => trainIdx[k]!);
+      const sc = fitMember(member, trIdx, teIdx.map((i) => labeled[i]!));
+      teIdx.forEach((idxValue, k) => oof.set(idxValue, sc[k]!));
+    }
+    const pts = recalPts(trainIdx.map((i) => ({ p: oof.get(i)!, y: y[i]! })));
+    return { raw, recal: raw.map((p) => applyRecal(pts, p)) };
+  };
+  const evalOddsModel = (members: OddsMember[]) => {
+    const rng = mulberry32(42);
+    const bRaw: number[] = [];
+    const aRaw: number[] = [];
+    const bRec: number[] = [];
+    const aRec: number[] = [];
+    const oofRec = new Map<number, number>();
+    for (let rep = 0; rep < 5; rep++) {
+      const idx = shuffledIdx(rng, labeled.length);
+      const folds = Array.from({ length: 5 }, (_, f) => idx.filter((_, k) => k % 5 === f));
+      for (const fold of folds) {
+        const test = new Set(fold);
+        const trainIdx = idx.filter((i) => !test.has(i));
+        const per = members.map((m) => memberScores(m, trainIdx, fold));
+        const raw = fold.map((_, k) => per.reduce((a, s) => a + s.raw[k]!, 0) / per.length);
+        const rec = fold.map((_, k) => per.reduce((a, s) => a + s.recal[k]!, 0) / per.length);
+        const yf = fold.map((i) => y[i]!);
+        bRaw.push(brierOf(raw, yf));
+        aRaw.push(auc(raw, yf));
+        bRec.push(brierOf(rec, yf));
+        aRec.push(auc(rec, yf));
+        if (rep === 0) fold.forEach((idxValue, k) => oofRec.set(idxValue, rec[k]!));
+      }
+    }
+    const sorted = labeled
+      .map((r, i) => ({ r, i }))
+      .sort((a, b) => (ageDays(snapshot.as_of, b.r.listed_at) ?? 0) - (ageDays(snapshot.as_of, a.r.listed_at) ?? 0));
+    const nWf = Math.floor(sorted.length * 0.65);
+    const wfTrain = sorted.slice(0, nWf).map((s) => s.i);
+    const wfTest = sorted.slice(nWf).map((s) => s.i);
+    const perWf = members.map((m) => memberScores(m, wfTrain, wfTest));
+    const wfRaw = wfTest.map((_, k) => perWf.reduce((a, s) => a + s.raw[k]!, 0) / perWf.length);
+    const wfRec = wfTest.map((_, k) => perWf.reduce((a, s) => a + s.recal[k]!, 0) / perWf.length);
+    const yWf = wfTest.map((i) => y[i]!);
+    const mean = (v: number[]): number => v.reduce((a, b) => a + b, 0) / Math.max(1, v.length);
+    return {
+      brier_cv_raw: mean(bRaw),
+      auc_cv_raw: mean(aRaw),
+      brier_cv: mean(bRec),
+      auc_cv: mean(aRec),
+      auc_cv_min: Math.min(...aRec),
+      brier_wf_raw: brierOf(wfRaw, yWf),
+      auc_wf_raw: auc(wfRaw, yWf),
+      brier_wf: brierOf(wfRec, yWf),
+      auc_wf: auc(wfRec, yWf),
+      oofRec,
+    };
+  };
+  const baselineMembers: OddsMember[] = [{ variant: 'spline', l2: 0 }];
+  const ensembleMembers: OddsMember[] = [
+    { variant: 'spline_ridge', l2: 0.3 },
+    { variant: 'hinge27', l2: 0 },
+    { variant: 'catrate_spline', l2: 0 },
+    { variant: 'quad', l2: 0 },
+  ];
+  const gateBase = evalOddsModel(baselineMembers);
+  const gateEns = evalOddsModel(ensembleMembers);
+  const gatePassed =
+    gateEns.brier_cv < gateBase.brier_cv && gateEns.auc_cv > gateBase.auc_cv &&
+    gateEns.brier_wf < gateBase.brier_wf && gateEns.auc_wf > gateBase.auc_wf;
+  const shippedMembers = gatePassed ? ensembleMembers : baselineMembers;
+  const shippedEval = gatePassed ? gateEns : gateBase;
+
+  // Ship: fit each member on all labeled peers; recalibrate with the
+  // member's own OOF quintile map; average across members.
   const raw = new Map<string, number>();
   const calibrated = new Map<string, number>();
-  universe.forEach((r, i) => {
-    const p = oddsProbability(betaAll, universeDesign.x, i, universeDesign.p);
-    raw.set(r.slug, round(p, 4));
-    calibrated.set(r.slug, round(recal(p), 4));
+  const memberUniverse = shippedMembers.map((member) => {
+    const encAll = oddsEncodings(labeled, snapshot.as_of, y, labeled.map((_, i) => i), member.variant);
+    const all = oddsDesign(labeled, snapshot.as_of, member.variant, cats, encAll);
+    const betaAll = logisticFit(all.x, new Float64Array(y), labeled.length, all.p, member.l2);
+    const universeDesign = oddsDesign(universe, snapshot.as_of, member.variant, cats, encAll);
+    const oof = results.get(member.variant)!.oof;
+    const pts = recalPts([...oof.entries()].map(([i, p]) => ({ p, y: y[i]! })));
+    return universe.map((_, i) => {
+      const p = oddsProbability(betaAll, universeDesign.x, i, universeDesign.p);
+      return { raw: p, recal: applyRecal(pts, p) };
+    });
   });
-  // v5 evidence: odds term ladder (both-tests survival rule) + the empirical
-  // record behind the odds, by no-token age bucket.
+  universe.forEach((r, i) => {
+    raw.set(r.slug, round(memberUniverse.reduce((a, s) => a + s[i]!.raw, 0) / memberUniverse.length, 4));
+    calibrated.set(r.slug, round(memberUniverse.reduce((a, s) => a + s[i]!.recal, 0) / memberUniverse.length, 4));
+  });
+  const calibration = Array.from({ length: 5 }, (_, k) => {
+    const pairs = [...shippedEval.oofRec.entries()].map(([i, p]) => ({ p, y: y[i]! })).sort((a, b) => a.p - b.p);
+    const chunk = pairs.slice(Math.floor((k * pairs.length) / 5), Math.floor(((k + 1) * pairs.length) / 5));
+    return {
+      mean_pred: round(chunk.reduce((a, v) => a + v.p, 0) / Math.max(1, chunk.length), 3),
+      observed: round(chunk.reduce((a, v) => a + v.y, 0) / Math.max(1, chunk.length), 3),
+      n: chunk.length,
+    };
+  });
+
+  // Leakage audit: what the same spline scores if it is (wrongly) given
+  // the market-cap column, and its in-sample fit. Printed so the held-out
+  // numbers can be judged against the shortcuts.
+  const leakDesign = (rows: SnapshotProtocol[]): { x: Float64Array; p: number } => {
+    const features = rows.map((r) => {
+      const la = Math.log10((ageDays(snapshot.as_of, r.listed_at) ?? 365) + 30);
+      const lt = Math.log10(Math.max(1, r.tvl_usd));
+      const x = [1, la, lt, r.chains.length, la * la, Math.max(0, la - 2.7), Math.max(0, la - 2.3), Math.log10((r.mcap_usd ?? 0) + 1)];
+      for (const c of cats) x.push((r.category ?? 'Unknown') === c ? 1 : 0);
+      return x;
+    });
+    const p = features[0]?.length ?? 0;
+    const x = new Float64Array(rows.length * p);
+    features.forEach((row, i) => row.forEach((v, j) => (x[i * p + j] = v)));
+    return { x, p };
+  };
+  const leakCv = ((): { auc: number; brier: number } => {
+    const rng = mulberry32(42);
+    const aucs: number[] = [];
+    const briers: number[] = [];
+    for (let rep = 0; rep < 5; rep++) {
+      const idx = shuffledIdx(rng, labeled.length);
+      const folds = Array.from({ length: 5 }, (_, f) => idx.filter((_, k) => k % 5 === f));
+      for (const fold of folds) {
+        const test = new Set(fold);
+        const trainIdx = idx.filter((i) => !test.has(i));
+        const train = leakDesign(trainIdx.map((i) => labeled[i]!));
+        const testD = leakDesign(fold.map((i) => labeled[i]!));
+        const beta = logisticFit(train.x, new Float64Array(trainIdx.map((i) => y[i]!)), trainIdx.length, train.p);
+        const scores = fold.map((_, k) => oddsProbability(beta, testD.x, k, testD.p));
+        aucs.push(auc(scores, fold.map((i) => y[i]!)));
+        briers.push(brierOf(scores, fold.map((i) => y[i]!)));
+      }
+    }
+    const mean = (v: number[]): number => v.reduce((a, b) => a + b, 0) / Math.max(1, v.length);
+    return { auc: mean(aucs), brier: mean(briers) };
+  })();
+  const inSample = ((): { auc: number; brier: number } => {
+    const enc = oddsEncodings(labeled, snapshot.as_of, y, labeled.map((_, i) => i), 'spline');
+    const d = oddsDesign(labeled, snapshot.as_of, 'spline', cats, enc);
+    const beta = logisticFit(d.x, new Float64Array(y), labeled.length, d.p);
+    const scores = labeled.map((_, i) => oddsProbability(beta, d.x, i, d.p));
+    return { auc: auc(scores, y), brier: brierOf(scores, y) };
+  })();
+
+  // Odds term ladder (both-tests survival rule) + the empirical record
+  // behind the odds, by no-token age bucket.
   const ladFeatures = (rows: SnapshotProtocol[], step: number, placebo: boolean): { x: Float64Array; p: number } => {
     const feats = rows.map((r, i) => {
       const src = placebo ? rows[(i + 37) % rows.length]! : r;
@@ -678,24 +853,19 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
     feats.forEach((row, i) => row.forEach((v, j) => (x[i * p + j] = v)));
     return { x, p };
   };
-  const brierOf = (scores: number[], yy: number[]): number => scores.reduce((a, s, i) => a + (s - yy[i]!) * (s - yy[i]!), 0) / Math.max(1, scores.length);
-  const ladEval = (step: number, placebo: boolean) => {
+  const ladEval = (step: number, placebo: boolean, l2 = 0) => {
     const rng = mulberry32(42);
     const briers: number[] = [];
     const aucs: number[] = [];
     for (let rep = 0; rep < 5; rep++) {
-      const idx = Array.from({ length: labeled.length }, (_, i) => i);
-      for (let i = idx.length - 1; i > 0; i--) {
-        const j = Math.floor(rng() * (i + 1));
-        [idx[i], idx[j]] = [idx[j]!, idx[i]!];
-      }
+      const idx = shuffledIdx(rng, labeled.length);
       const folds = Array.from({ length: 5 }, (_, f) => idx.filter((_, k) => k % 5 === f));
       for (const fold of folds) {
         const test = new Set(fold);
         const trainIdx = idx.filter((i) => !test.has(i));
         const train = ladFeatures(trainIdx.map((i) => labeled[i]!), step, placebo);
         const testD = ladFeatures(fold.map((i) => labeled[i]!), step, placebo);
-        const b = logisticFit(train.x, new Float64Array(trainIdx.map((i) => y[i]!)), trainIdx.length, train.p);
+        const b = logisticFit(train.x, new Float64Array(trainIdx.map((i) => y[i]!)), trainIdx.length, train.p, l2);
         const scores = fold.map((_, k) => oddsProbability(b, testD.x, k, testD.p));
         briers.push(brierOf(scores, fold.map((i) => y[i]!)));
         aucs.push(auc(scores, fold.map((i) => y[i]!)));
@@ -712,7 +882,7 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
       const testPart = sorted.slice(n);
       const train = ladFeatures(trainPart.map((s) => s.r), step, placebo);
       const testD = ladFeatures(testPart.map((s) => s.r), step, placebo);
-      const b = logisticFit(train.x, new Float64Array(trainPart.map((s) => y[s.i]!)), trainPart.length, train.p);
+      const b = logisticFit(train.x, new Float64Array(trainPart.map((s) => y[s.i]!)), trainPart.length, train.p, l2);
       testPart.forEach((s, k) => {
         wfScores.push(oddsProbability(b, testD.x, k, testD.p));
         wfY.push(y[s.i]!);
@@ -725,15 +895,34 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
       auc_wf: round(auc(wfScores, wfY), 4),
     };
   };
-  const ladNames = ['Base rate of peers', '+ No-token age', '+ Category', '+ Size (ln TVL)', '+ Chain count', '+ Age spline (shipped)', "Placebo: another peer's age"];
-  const ladRaw = ladNames.map((term, i) => ({ term, ...ladEval(Math.min(i, 5), i === 6) }));
+  const ladRaw = [
+    { term: 'Base rate of peers', ...ladEval(0, false) },
+    { term: '+ No-token age', ...ladEval(1, false) },
+    { term: '+ Category', ...ladEval(2, false) },
+    { term: '+ Size (ln TVL)', ...ladEval(3, false) },
+    { term: '+ Chain count', ...ladEval(4, false) },
+    { term: '+ Age spline', ...ladEval(5, false) },
+    { term: '+ Ridge-shrunk spline', ...ladEval(5, false, 0.3) },
+    {
+      term: gatePassed ? '+ Ensemble of age shapes (shipped)' : '+ Ensemble of age shapes',
+      brier_cv: round(gateEns.brier_cv_raw, 4),
+      auc_cv: round(gateEns.auc_cv_raw, 4),
+      brier_wf: round(gateEns.brier_wf_raw, 4),
+      auc_wf: round(gateEns.auc_wf_raw, 4),
+    },
+    { term: "Placebo: another peer's age", ...ladEval(5, true) },
+  ];
   let bestBrierCv = Infinity;
   let bestBrierWf = Infinity;
   const oddsLadder = ladRaw.map((s, i) => {
     let status: string;
     if (i === 0) status = 'baseline';
+    // The ensemble row is not a sequential term: it ships by the dual gate
+    // against the spline it replaces (Brier and AUC, both folds), so it
+    // carries its own status instead of the running-best term rule.
+    else if (i === ladRaw.length - 2) status = gatePassed ? 'shipped' : 'not kept';
     else if (s.brier_cv < bestBrierCv && s.brier_wf < bestBrierWf) status = 'kept';
-    else status = i === 6 ? 'rejected' : 'not kept';
+    else status = i === ladRaw.length - 1 ? 'rejected' : 'not kept';
     if (status === 'baseline' || status === 'kept') {
       bestBrierCv = Math.min(bestBrierCv, s.brier_cv);
       bestBrierWf = Math.min(bestBrierWf, s.brier_wf);
@@ -756,17 +945,32 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
     raw,
     calibrated,
     summary: {
-      variant: bestVariant,
+      variant: gatePassed ? 'ensemble4' : 'spline',
       variants_cv_auc: Object.fromEntries(variants.map((v) => [v, round(meanAuc(v), 4)])),
-      cv_auc_mean: round(meanAuc(bestVariant), 4),
-      cv_auc_min: round(Math.min(...best.aucs), 4),
+      cv_auc_mean: round(shippedEval.auc_cv, 4),
+      cv_auc_min: round(shippedEval.auc_cv_min, 4),
       calibration_oof: calibration,
       labeled_n: labeled.length,
       positives: y.reduce((a, b) => a + b, 0),
       strict_mcap_cv_auc: round(strictBestAuc, 4),
       strict_mcap_positives: yStrict.reduce((a, b) => a + b, 0),
-      brier_oof: round(pairs.reduce((a, v) => a + (v.p - v.y) * (v.p - v.y), 0) / Math.max(1, pairs.length), 4),
+      brier_oof: round(shippedEval.brier_cv, 4),
+      brier_wf: round(shippedEval.brier_wf, 4),
+      auc_wf: round(shippedEval.auc_wf, 4),
       brier_base_rate: round((() => { const m = y.reduce((a, b) => a + b, 0) / Math.max(1, y.length); return y.reduce((a, v) => a + (m - v) * (m - v), 0) / Math.max(1, y.length); })(), 4),
+      gate: {
+        passed: gatePassed,
+        baseline_brier_cv: round(gateBase.brier_cv, 4),
+        baseline_auc_cv: round(gateBase.auc_cv, 4),
+        baseline_brier_wf: round(gateBase.brier_wf, 4),
+        baseline_auc_wf: round(gateBase.auc_wf, 4),
+      },
+      leakage_audit: {
+        mcap_feature_auc_cv: round(leakCv.auc, 4),
+        mcap_feature_brier_cv: round(leakCv.brier, 4),
+        in_sample_auc: round(inSample.auc, 4),
+        in_sample_brier: round(inSample.brier, 4),
+      },
       ladder: oddsLadder,
       record_table: recordTable,
       terms_kept: oddsLadder.filter((t) => t.status === 'kept').length,
@@ -774,6 +978,7 @@ function buildOdds(snapshot: Snapshot, universe: SnapshotProtocol[], cats: strin
     },
   };
 }
+
 
 // ---------- farm economics ----------
 function chainGas(chain: string): { setup: number; weekly: number } {
