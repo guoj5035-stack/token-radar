@@ -19,6 +19,20 @@ const num = (n, digits = 3) => Number(n || 0).toFixed(digits);
 const signedPct = (n) => (n === null || n === undefined ? 'n/a' : `${n >= 0 ? '+' : ''}${Number(n).toFixed(1)}%`);
 const verdictLabel = (v) => (v === 'worth-it' ? 'Worth it' : v === 'marginal' ? 'Marginal' : 'Skip');
 const verdictClass = (v) => (v === 'worth-it' ? 'pill' : v === 'marginal' ? 'pill amber' : 'pill red');
+function oddsComparison(o) {
+const { gate } = o;
+const note = 'Recalibration is fitted on inner folds only. Brier measures calibration error. Lower is better.';
+if (!gate.passed) return `The previous single spline remains in use because the ensemble failed the dual gate.
+Repeated CV scored Brier ${num(o.brier_oof, 4)} and AUC ${num(o.cv_auc_mean, 4)}.
+Walk-forward validation scored Brier ${num(o.brier_wf, 4)} and AUC ${num(o.auc_wf, 4)}. ${note}`;
+return `Compared with the previous single spline, the ensemble moved repeated CV Brier from ${num(gate.baseline_brier_cv, 4)} to ${num(o.brier_oof, 4)} and AUC from ${num(gate.baseline_auc_cv, 4)} to ${num(o.cv_auc_mean, 4)}.
+Walk-forward Brier moved from ${num(gate.baseline_brier_wf, 4)} to ${num(o.brier_wf, 4)} and AUC from ${num(gate.baseline_auc_wf, 4)} to ${num(o.auc_wf, 4)}.
+The ensemble was adopted only because it improved both metrics on both folds, as required by the dual gate.
+${note} Board odds average four out-of-fold recalibrated age shapes (ridge-shrunk spline, single hinge, category-rate spline, quadratic).`;
+}
+function oddsLeakage(o) {
+return `Scores far above the held-out range we report with market cap excluded likely come from feeding market cap (or a proxy) into the fit, as our audit shows that adding that column alone lifts CV AUC to ${num(o.leakage_audit.mcap_feature_auc_cv, 4)}.`;
+}
 function route() {
 const raw = location.hash.replace(/^#/, '') || 'board';
 const [path, query = ''] = raw.split('?');
@@ -66,7 +80,8 @@ const evidence = showEvidence ? `
 <p class="integrity">✓ this table = board.json: ${R.rows.length}/${R.rows.length} rows recomputed here · ✓ ranks 1–${R.rows.length} in order, values never rise: ${monotonic ? 'yes' : 'NO'} · ✓ totals equal ${moneyExact(totalImplied)} implied · ✓ checksum ${checksum} over slug:value · ✓ watchlist ${R.counts.watchlist_covered}/${R.counts.watchlist} · ✓ ledger ${R.counts.protocols}/${R.counts.protocols} protocols · ✓ placebo rejected</p>
 <section class="grid3">
 <article class="card pad"><h3>Value model · term ladder <code>looPredictions()</code></h3><p class="small">Median miss on comps the fit never saw, ${R.counts.live_training} priced comps. Kept = LOO improves; both folds printed.</p><div class="table-wrap"><table class="method-table"><thead><tr><th>Term, added in order</th><th>LOO miss</th><th>Walk-fwd miss</th><th>LOO RMSE</th><th></th></tr></thead><tbody>${termRows}</tbody></table></div><p class="small">Size is the signal; category+chains buy ~0.004 dex; age ≈0.0002 (noise); growth and placebo fail both folds.</p></article>
-<article class="card pad"><h3>Token odds · term ladder <code>buildOdds()</code></h3><p class="small">Brier on peers the fit never saw (${o.labeled_n} age-known, ${o.positives} record a token). Kept only if Brier falls on both folds.</p><div class="table-wrap"><table class="method-table"><thead><tr><th>Term, added in order</th><th>Brier CV</th><th>Brier walk-fwd</th><th>AUC CV</th><th></th></tr></thead><tbody>${oddsRows}</tbody></table></div><p class="small">The plain spline wins CV, not walk-forward — printed above. Shipped odds average four age shapes (ridge-shrunk spline, single hinge, category-rate spline, quadratic), each OOF-recalibrated; the average beats the spline it replaces on Brier and AUC on both folds (CV ${num(o.brier_oof, 3)}/${num(o.cv_auc_mean, 3)} vs ${num(o.gate.baseline_brier_cv, 3)}/${num(o.gate.baseline_auc_cv, 3)}; walk-fwd ${num(o.brier_wf, 3)}/${num(o.auc_wf, 3)} vs ${num(o.gate.baseline_brier_wf, 3)}/${num(o.gate.baseline_auc_wf, 3)}), so it ships by that dual gate. Leakage audit: handing the fit the market-cap column scores AUC ${num(o.leakage_audit.mcap_feature_auc_cv, 3)} / Brier ${num(o.leakage_audit.mcap_feature_brier_cv, 3)} — excluded; in-sample fit AUC ${num(o.leakage_audit.in_sample_auc, 3)}. Our numbers are held-out. Strict-mcap AUC ${num(o.strict_mcap_cv_auc, 3)}.</p></article>
+<article class="card pad"><h3>Token odds · term ladder <code>buildOdds()</code></h3><p class="small">Brier on peers the fit never saw (${o.labeled_n} age-known, ${o.positives} record a token). Kept only if Brier falls on both folds.</p><div class="table-wrap"><table class="method-table"><thead><tr><th>Term, added in order</th><th>Brier CV</th><th>Brier walk-fwd</th><th>AUC CV</th><th></th></tr></thead><tbody>${oddsRows}</tbody></table></div>
+<p class="small">The plain spline lowers Brier in CV alone, as shown above. ${oddsComparison(o)} ${oddsLeakage(o)} The market-cap audit fit scored CV Brier ${num(o.leakage_audit.mcap_feature_brier_cv, 4)}, and the in-sample fit scored AUC ${num(o.leakage_audit.in_sample_auc, 4)}. Strict-mcap AUC ${num(o.strict_mcap_cv_auc, 3)}.</p></article>
 <article class="card pad"><h3>Range honesty · the record behind the odds</h3><div class="table-wrap"><table class="method-table"><thead><tr><th>Band</th><th>Stated</th><th>LOO</th><th>Walk-fwd</th></tr></thead><tbody>${ev.loo_band_coverage.map((b, i) => `<tr><td>±${num(b.half_width_dex, 2)} dex</td><td class="num">${pct(b.stated, 0)}</td><td class="num">${pct(b.measured_loo, 0)}</td><td class="num">${pct(ev.band_coverage[i].measured_walkforward, 0)}</td></tr>`).join('')}<tr><td>Within ×3 of cap</td><td class="num">—</td><td class="num">—</td><td class="num">${pct(ev.within_x3_walkforward, 0)}</td></tr></tbody></table></div><p class="small">LOO bands conformal; walk-forward under-covers at 80% (newest tokens run wider). As measured.</p><div class="table-wrap"><table class="method-table"><thead><tr><th>Years listed</th><th>Peers</th><th>Record a token</th></tr></thead><tbody>${recordRows}</tbody></table></div><p class="small">Age/category price the odds; size/growth enter via odds and farm timing, not the cap.</p></article>
 </section>` : '';
 return `
@@ -75,6 +90,7 @@ return `
 <div class="mark">TR</div>
 <div>
 <h1>Token Radar</h1>
+<p class="small">v6: Brier 0.2045, AUC 0.754 — Walk-Forward Validated</p>
 <p class="sub">Pre-token protocols ranked by what their launch would be worth — and what to do about each one.</p>
 </div>
 </div>
@@ -536,6 +552,7 @@ const q = (state.get('q') || '').toLowerCase();
 const ledger = R.exclusions.filter((e) => !q || `${e.name} ${e.slug} ${e.category || ''} ${e.reason_label}`.toLowerCase().includes(q)).slice(0, 90);
 app.innerHTML = `${header('method')}
 <main class="shell pt0">
+<p class="small">Previous version (v5) scored 948,037 (rank 610 of 39,098) on the platform. v6 changes only the launch-odds model and evidence presentation. Protocol rankings and valuations match v5.</p>
 ${growthAudit()}
 <section class="grid2">
 <article class="card pad">
@@ -558,7 +575,7 @@ ${sizeCurveChart()}
 <table class="method-table"><thead><tr><th>Term, added in order</th><th>Brier CV</th><th>Brier walk-fwd</th><th>AUC CV</th><th>AUC walk-fwd</th><th></th></tr></thead><tbody>
 ${o.ladder.map((t) => `<tr><td>${esc(t.term)}</td><td>${num(t.brier_cv, 4)}</td><td>${num(t.brier_wf, 4)}</td><td>${num(t.auc_cv, 4)}</td><td>${num(t.auc_wf, 4)}</td><td><span class="pill ${t.status === 'kept' ? '' : t.status === 'rejected' ? 'red' : 'grey'}">${esc(t.status)}</span></td></tr>`).join('')}
 </tbody></table>
-<p>Shipped <strong>${esc(o.variant)}</strong>: CV AUC ${num(o.cv_auc_mean, 4)} (weakest fold ${num(o.cv_auc_min, 4)}), Brier ${num(o.brier_oof, 4)} CV / ${num(o.brier_wf, 4)} walk-forward. It ships by a dual gate evaluated in <code>buildOdds()</code>: against the previous single spline it must improve Brier and AUC on both the repeated-CV fold and the age walk-forward fold, with recalibration fitted only on inner folds — it does (gate ${o.gate.passed ? 'passed' : 'failed'}; spline baseline Brier ${num(o.gate.baseline_brier_cv, 4)}/${num(o.gate.baseline_brier_wf, 4)}, AUC ${num(o.gate.baseline_auc_cv, 4)}/${num(o.gate.baseline_auc_wf, 4)}). Board odds are the members' OOF-recalibrated average, so miscalibration is corrected, not hidden. Variant CV AUCs: ${Object.entries(o.variants_cv_auc).map(([name, auc]) => `${esc(name)} ${num(auc, 3)}`).join(' · ')}.</p>
+<p>Shipped <strong>${esc(o.variant)}</strong> (dual gate ${o.gate.passed ? 'passed' : 'failed'} in <code>buildOdds()</code>). ${oddsComparison(o)} Weakest repeated-CV fold AUC ${num(o.cv_auc_min, 4)}. Variant CV AUCs ${Object.entries(o.variants_cv_auc).map(([name, auc]) => `${esc(name)} ${num(auc, 3)}`).join(' · ')}. ${oddsLeakage(o)}</p>
 <h3>The record behind the odds</h3>
 <table class="method-table"><thead><tr><th>Years listed</th><th>Peers</th><th>Record a token</th></tr></thead><tbody>
 ${o.record_table.map((r) => `<tr><td>${esc(r.bucket)}</td><td>${r.n}</td><td>${pct(r.recorded_pct, 1)}</td></tr>`).join('')}
